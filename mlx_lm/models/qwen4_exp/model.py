@@ -315,22 +315,18 @@ class MtpDraftModel(nn.Module):
         parts = []
         j = 0
         while j < n_in:
-            p = doff + j - 1
-            if p < 0:
-                if self._zero is None:
-                    self._zero = mx.zeros((1, 1, buf.shape[-1]), dtype=buf.dtype)
-                parts.append(self._zero)
-                j += 1
-            elif p == self._own_pos and self._own is not None:
-                # The draft chains on its own previous multi-stream: the
-                # trunk's stream at positions past the acceptance boundary
-                # was computed from rejected tokens and is stale.
-                parts.append(self._own)
-                j += 1
-            elif start <= p < start + buf.shape[1]:
+            # Draft cache position i pairs token t_{i+1} with trunk hidden h_i.
+            p = doff + j
+            if start <= p < start + buf.shape[1]:
+                # Prefer the trunk's verified stream whenever p is in the
+                # current window (prefill, all-accept verify, or post-rejection
+                # replay); only chain on _own for draft steps past the trunk.
                 end = min(j + (start + buf.shape[1] - p), n_in)
                 parts.append(buf[:, p - start : p - start + (end - j)])
                 j = end
+            elif p == self._own_pos and self._own is not None:
+                parts.append(self._own)
+                j += 1
             else:
                 raise ValueError(f"MTP draft: no hidden stream for position {p}")
         return parts[0] if len(parts) == 1 else mx.concatenate(parts, 1)
@@ -347,7 +343,7 @@ class MtpDraftModel(nn.Module):
         hidden = self._hidden_for(doff, inputs.shape[1])
         out, multi = mtp(inputs, hidden, c, embed_tokens=self.model.model.embed_tokens)
         self._own = multi[:, -1:]
-        self._own_pos = doff + inputs.shape[1] - 1
+        self._own_pos = doff + inputs.shape[1]
         if self.model.args.text.tie_word_embeddings:
             return self.model.model.embed_tokens.as_linear(out)
         return self.model.lm_head(out)

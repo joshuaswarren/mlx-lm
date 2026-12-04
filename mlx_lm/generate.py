@@ -601,19 +601,23 @@ def speculative_generate_step(
         return y
 
     def _prefill_mtp(y):
-        # The MTP draft consumes the trunk's hidden streams, so the trunk
-        # leads each chunk and the draft follows on the same tokens. In a
-        # pipeline, only rank 0 owns the MTP head and hidden stream.
+        # The MTP draft consumes the trunk's hidden streams shifted by one
+        # token: draft position i pairs token t_{i+1} with trunk hidden h_i
+        # (matching training RoPE alignment with no dummy position-0 token).
+        first_chunk = True
         while y.size > 1:
             n_to_process = min(prefill_step_size, y.size - 1)
             model(y[:n_to_process][None], cache=model_cache)
             if pipeline_rank == 0:
-                draft_model(y[:n_to_process][None], cache=draft_cache)
+                draft_in = y[1:n_to_process] if first_chunk else y[:n_to_process]
+                if draft_in.size > 0:
+                    draft_model(draft_in[None], cache=draft_cache)
             quantize_cache_fn(model_cache)
             if pipeline_rank == 0:
                 quantize_cache_fn(draft_cache)
             mx.eval([c.state for c in model_cache] + [c.state for c in draft_cache])
             y = y[n_to_process:]
+            first_chunk = False
             mx.clear_cache()
         return y
 
