@@ -526,6 +526,10 @@ def speculative_generate_step(
     # cache list and needs the trunk's hidden streams, so its prefill and
     # cache rewinds take a different path below.
     is_mtp = getattr(draft_model, "_mtp_target", None) is model
+    inner = getattr(model, "model", model)
+    pipeline_size = getattr(inner, "pipeline_size", 1) if is_mtp else 1
+    pipeline_rank = getattr(inner, "pipeline_rank", 0) if pipeline_size > 1 else 0
+    is_pp_mtp = is_mtp and pipeline_size > 1
 
     # Create the KV cache for generation
     if prompt_cache is None:
@@ -598,13 +602,16 @@ def speculative_generate_step(
 
     def _prefill_mtp(y):
         # The MTP draft consumes the trunk's hidden streams, so the trunk
-        # leads each chunk and the draft follows on the same tokens.
+        # leads each chunk and the draft follows on the same tokens. In a
+        # pipeline, only rank 0 owns the MTP head and hidden stream.
         while y.size > 1:
             n_to_process = min(prefill_step_size, y.size - 1)
             model(y[:n_to_process][None], cache=model_cache)
-            draft_model(y[:n_to_process][None], cache=draft_cache)
+            if pipeline_rank == 0:
+                draft_model(y[:n_to_process][None], cache=draft_cache)
             quantize_cache_fn(model_cache)
-            quantize_cache_fn(draft_cache)
+            if pipeline_rank == 0:
+                quantize_cache_fn(draft_cache)
             mx.eval([c.state for c in model_cache] + [c.state for c in draft_cache])
             y = y[n_to_process:]
             mx.clear_cache()
@@ -637,6 +644,11 @@ def speculative_generate_step(
         # in the token stream.
         model(replay_tokens[: n_replay + 1][None], cache=cache)
         quantize_cache_fn(cache)
+        if is_pp_mtp:
+            to_eval = [c.state for c in cache]
+            if pipeline_rank == 0 and getattr(inner, "_draft_buf", None) is not None:
+                to_eval.append(inner._draft_buf[1])
+            mx.eval(to_eval)
 
     def _rewind_cache(num_draft, num_accept, saved, verify_tokens):
         if is_mtp:
@@ -659,6 +671,20 @@ def speculative_generate_step(
     def _draft_generate(y, num_draft):
         if num_draft == 0:
             return mx.array([], mx.uint32)
+        if is_pp_mtp:
+            if pipeline_rank == 0:
+                ys = []
+                for _ in range(num_draft):
+                    y, _ = _step(draft_model, draft_cache, y)
+                    mx.async_eval(y)
+                    ys.append(y)
+                draft_tokens = mx.concatenate(ys).reshape((num_draft,))
+                return mx.distributed.all_gather(draft_tokens.astype(mx.int32))[
+                    :num_draft
+                ].astype(mx.uint32)
+            return mx.distributed.all_gather(mx.zeros((num_draft,), dtype=mx.int32))[
+                :num_draft
+            ].astype(mx.uint32)
         ys = []
         for _ in range(num_draft):
             y, _ = _step(draft_model, draft_cache, y)
@@ -690,7 +716,26 @@ def speculative_generate_step(
                 y = mx.concatenate([y, draft_tokens])
                 saved = _save_state(model_cache) if is_mtp else None
                 verify_tokens = y
-                tokens, logprobs = _step(model, model_cache, y, num_draft + 1)
+                if is_pp_mtp:
+                    if pipeline_rank == 0:
+                        tokens, logprobs = _step(model, model_cache, y, num_draft + 1)
+                        tokens = mx.distributed.all_gather(
+                            tokens.reshape((num_draft + 1,)).astype(mx.int32)
+                        )[: num_draft + 1].astype(mx.uint32)
+                    else:
+                        logits = model(y[None], cache=model_cache)
+                        logits = logits[:, -(num_draft + 1) :, :]
+                        quantize_cache_fn(model_cache)
+                        logprobs = (
+                            logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                        ).squeeze(0)
+                        tokens = mx.distributed.all_gather(
+                            mx.depends(
+                                mx.zeros((num_draft + 1,), dtype=mx.int32), logprobs
+                            )
+                        )[: num_draft + 1].astype(mx.uint32)
+                else:
+                    tokens, logprobs = _step(model, model_cache, y, num_draft + 1)
                 mx.eval(tokens, draft_tokens)
                 draft_tokens = draft_tokens.tolist()
                 tokens = tokens.tolist()
