@@ -713,7 +713,9 @@ class NGramEmbedding(nn.Module):
         self._host_tables = {}
         self._host_gs = None
         self._host_bits = None
-        self.ngram_embedding = []
+        # Kept for checkpoint layouts that are not host-offloaded;
+        # checkpoint.sanitize clears the list when it parks the tables.
+        self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
 
         mults = _ngram_multipliers(
             vocab_size=args.vocab_size,
@@ -764,15 +766,17 @@ class NGramEmbedding(nn.Module):
             for h in range(self.ngram_heads):
                 t = self._host_tables[h]
                 idx = r[..., h]
-                w = mx.array(t["weight"][idx])
-                if "weight" in t["_u16"]:
-                    w = w.view(mx.bfloat16)
+                w = mx.array(t["weight"][idx]).view(t["_dtypes"]["weight"])
                 if "scales" in t:
                     outs.append(
                         mx.dequantize(
                             w,
-                            scales=mx.array(t["scales"][idx]).view(mx.bfloat16),
-                            biases=mx.array(t["biases"][idx]).view(mx.bfloat16),
+                            scales=mx.array(t["scales"][idx]).view(
+                                t["_dtypes"]["scales"]
+                            ),
+                            biases=mx.array(t["biases"][idx]).view(
+                                t["_dtypes"]["biases"]
+                            ),
                             group_size=self._host_gs,
                             bits=self._host_bits,
                         )

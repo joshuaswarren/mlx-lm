@@ -97,6 +97,12 @@ def _np_split_rows(shards, sizes):
     tables, start = [], 0
     for size in sizes:
         end = start + size
+        if size <= 0:
+            tables.append(
+                np.empty((0,) + shards[0].shape[1:], dtype=shards[0].dtype)
+            )
+            start = end
+            continue
         first, last = start // rows, (end - 1) // rows
         pieces = [
             s[max(start - i * rows, 0) : min(end - i * rows, rows)]
@@ -137,10 +143,7 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
     ple_raw = {}
     for k in [k for k in weights if ".ple.ple_embedding.ngram_embedding.shards." in k]:
         v = weights.pop(k)
-        if v.dtype == mx.uint32:
-            ple_raw[k] = (np.asarray(v), False)
-        else:
-            ple_raw[k] = (np.asarray(v.view(mx.uint16)), True)
+        ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype)
         del v
 
     out, experts = {}, {}
@@ -234,17 +237,41 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         lay = int(emb_base.split(".layers.")[1].split(".")[0])
         emb = model.model.layers[lay].ple.ple_embedding
         for name, shard_map in by_name.items():
+            i0 = sorted(shard_map)[0]
             shards = [shard_map[i][0] for i in sorted(shard_map)]
-            u16 = shard_map[sorted(shard_map)[0]][1]
             for h, tbl in enumerate(_np_split_rows(shards, emb.head_vocab_sizes)):
                 t = emb._host_tables.setdefault(h, {})
                 t[name] = tbl
-                if u16:
-                    t.setdefault("_u16", set()).add(name)
-        if emb._host_tables and "scales" in emb._host_tables[0]:
+                t.setdefault("_dtypes", {})[name] = shard_map[i0][1]
+        if emb._host_tables:
+            emb.ngram_embedding.clear()
+        if "scales" in emb._host_tables[0]:
             emb._host_gs = emb.head_dim // emb._host_tables[0]["scales"].shape[-1]
             emb._host_bits = (
                 emb._host_tables[0]["weight"].shape[-1] * 32 // emb.head_dim
             )
 
+    return out
+
+
+def ple_host_weights(model) -> dict:
+    """Re-materialize host-parked PLE tables for save/extract paths.
+
+    sanitize() parks the PLE shards in host RAM, so model.parameters()
+    does not contain them; callers that serialize weights must merge the
+    dict returned here (keys match the per-head module layout).
+    """
+    out = {}
+    for lay, layer in enumerate(model.model.layers):
+        ple = getattr(layer, "ple", None)
+        emb = getattr(ple, "ple_embedding", None)
+        if emb is None or not getattr(emb, "_host_tables", None):
+            continue
+        base = f"model.layers.{lay}.ple.ple_embedding.ngram_embedding"
+        for h, t in emb._host_tables.items():
+            for name in ("weight", "scales", "biases"):
+                if name in t:
+                    out[f"{base}.{h}.{name}"] = mx.array(t[name]).view(
+                        t["_dtypes"][name]
+                    )
     return out
