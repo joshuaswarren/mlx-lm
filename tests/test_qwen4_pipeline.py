@@ -1,7 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 import mlx.core as mx

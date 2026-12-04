@@ -110,11 +110,7 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
             cache = cache[: len(held)]
 
         if self.pipeline_rank == self.pipeline_size - 1:
-            h = (
-                self.embed_tokens(ids)
-                if input_embeddings is None
-                else input_embeddings
-            )
+            h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
             h = mx.tile(h, (1, 1, self.hc))
         else:
             b, t = (
