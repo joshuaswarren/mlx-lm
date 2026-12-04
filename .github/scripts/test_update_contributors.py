@@ -1,3 +1,5 @@
+# Copyright © 2026 Joshua Warren
+
 """Offline behaviour tests for update_contributors.py (stdlib unittest only)."""
 
 import importlib.util
@@ -29,7 +31,9 @@ class FakeApi:
     def get_json(self, path):
         self.calls += 1
         if self.fail_after is not None and self.calls > self.fail_after:
-            raise uc.ApiError("simulated network failure after page %d" % self.fail_after)
+            raise uc.ApiError(
+                "simulated network failure after page %d" % self.fail_after
+            )
         status, body, nxt = self.responses.pop(0)
         return status, body, nxt
 
@@ -40,7 +44,11 @@ def page(items, nxt=None):
 
 class CollectAuthorsTests(unittest.TestCase):
     def test_union_dedup_and_deterministic_order(self):
-        contributors = [{"login": "Alice"}, {"login": "bob"}, {"login": "joshuaswarren"}]
+        contributors = [
+            {"login": "Alice"},
+            {"login": "bob"},
+            {"login": "joshuaswarren"},
+        ]
         pr_authors = ["bob", "CAROL", "joshuaswarren"]
         out = uc.collect_authors(contributors, pr_authors, "joshuaswarren", set())
         self.assertEqual(out, ["Alice", "bob", "CAROL"])
@@ -57,22 +65,27 @@ class CollectAuthorsTests(unittest.TestCase):
             {"login": "cursoragent"},
         ]
         pr_authors = ["somebot[bot]", "REALHUMAN", "excludedperson"]
-        out = uc.collect_authors(contributors, pr_authors, "joshuaswarren",
-                                 {"excludedperson", "cursoragent"})
+        out = uc.collect_authors(
+            contributors, pr_authors, "joshuaswarren", {"excludedperson", "cursoragent"}
+        )
         self.assertEqual(out, ["realhuman"])
 
     def test_bot_suffix_case_insensitive(self):
-        out = uc.collect_authors([{"login": "Renovate[Bot]"}], ["Web-FLOW"], "joshuaswarren", set())
+        out = uc.collect_authors(
+            [{"login": "Renovate[Bot]"}], ["Web-FLOW"], "joshuaswarren", set()
+        )
         self.assertEqual(out, [])
 
 
 class FetchAllTests(unittest.TestCase):
     def test_multi_page_union(self):
-        api = FakeApi([
-            page([{"login": "a"}] * 100, "https://x?page=2"),
-            page([{"login": "b"}] * 100, "https://x?page=3"),
-            page([{"login": "c"}]),
-        ])
+        api = FakeApi(
+            [
+                page([{"login": "a"}] * 100, "https://x?page=2"),
+                page([{"login": "b"}] * 100, "https://x?page=3"),
+                page([{"login": "c"}]),
+            ]
+        )
         items = uc.fetch_all(api.get_json, "repos/o/r/x")
         self.assertEqual(len(items), 201)
         self.assertEqual(items.count({"login": "c"}), 1)
@@ -97,7 +110,10 @@ class FileUpdateTests(unittest.TestCase):
     DONOR_FILE = (
         "# Contributors\n\n## Hardware donors\n\n- Alice Mac (donated an M1)\n\n"
         "## Manual credits\n\n- [@someone](https://github.com/someone) for the cable\n\n"
-        + BEGIN + "\n\nold\n- [@stale](https://github.com/stale)\n\n" + END + "\n"
+        + BEGIN
+        + "\n\nold\n- [@stale](https://github.com/stale)\n\n"
+        + END
+        + "\n"
     )
 
     def test_replaces_only_generated_region(self):
@@ -105,7 +121,9 @@ class FileUpdateTests(unittest.TestCase):
         new_text, changed = uc.update_contributors_md(self.DONOR_FILE, registry)
         self.assertTrue(changed)
         self.assertIn("- Alice Mac (donated an M1)", new_text)
-        self.assertIn("- [@someone](https://github.com/someone) for the cable", new_text)
+        self.assertIn(
+            "- [@someone](https://github.com/someone) for the cable", new_text
+        )
         self.assertNotIn("stale", new_text)
         self.assertIn("freshface", new_text)
         # donor/manual text byte-identical outside the markers
@@ -150,39 +168,63 @@ class FileUpdateTests(unittest.TestCase):
 
 class EndToEndTests(unittest.TestCase):
     def test_main_check_mode_reports_change_without_writing(self):
-        api = FakeApi([
-            page([{"login": "alice"}]),
-            page([{"user": {"login": "joshuaswarren"}, "merged_at": "2026-01-01T00:00:00Z"}]),
-            page([{"login": "alice"}]),
-            page([{"login": "bob"}]),
-        ])
+        api = FakeApi(
+            [
+                page([{"login": "alice"}]),
+                page(
+                    [
+                        {
+                            "user": {"login": "joshuaswarren"},
+                            "merged_at": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                ),
+                page([{"login": "alice"}]),
+                page([{"login": "bob"}]),
+            ]
+        )
         existing = "x\n" + BEGIN + "\nold\n" + END + "\n"
-        rc, _, changed = uc.main(["prog", "--check"], api.get_json, existing_text=existing,
-                                 repo="r", owner="joshuaswarren")
+        rc, _, changed = uc.main(
+            ["prog", "--check"],
+            api.get_json,
+            existing_text=existing,
+            repo="r",
+            owner="joshuaswarren",
+        )
         self.assertEqual((rc, changed), (1, True))
         self.assertEqual(api.calls, 2)
 
     def test_main_failure_exits_nonzero(self):
         api = FakeApi([], fail_after=0)
         with self.assertRaises(uc.ApiError):
-            uc.main(["prog"], api.get_json, existing_text=None, repo="r", owner="joshuaswarren")
+            uc.main(
+                ["prog"],
+                api.get_json,
+                existing_text=None,
+                repo="r",
+                owner="joshuaswarren",
+            )
 
     def test_main_updates_file(self):
-        api = FakeApi([
-            page([{"login": "alice"}]),
-            page([{"user": {"login": "bob"}, "merged_at": "2026-01-01T00:00:00Z"}]),
-        ])
+        api = FakeApi(
+            [
+                page([{"login": "alice"}]),
+                page([{"user": {"login": "bob"}, "merged_at": "2026-01-01T00:00:00Z"}]),
+            ]
+        )
         target = os.path.join(tempfile.mkdtemp(), "CONTRIBUTORS.md")
-        rc, text, changed = uc.main(["prog"], api.get_json,
-                                    repo="r", owner="joshuaswarren",
-                                    contributors_path=target, write_to=target)
+        rc, text, changed = uc.main(
+            ["prog"],
+            api.get_json,
+            repo="r",
+            owner="joshuaswarren",
+            contributors_path=target,
+            write_to=target,
+        )
         self.assertEqual((rc, changed), (0, True))
         self.assertIn("alice", text)
         self.assertIn("bob", text)
-        import contextlib, io
         os.remove(target)
-
-
 
 
 class EnvModeTests(unittest.TestCase):
@@ -240,6 +282,7 @@ class EnvModeTests(unittest.TestCase):
     def test_emit_writes_file_and_reports_change(self):
         import contextlib
         import io
+
         target = os.path.join(self.dir, "CONTRIBUTORS.md")
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
@@ -252,6 +295,7 @@ class EnvModeTests(unittest.TestCase):
     def test_emit_without_destination_writes_nothing(self):
         import contextlib
         import io
+
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             rc = uc._emit("body", False, None)
@@ -262,7 +306,9 @@ class EnvModeTests(unittest.TestCase):
         original = "donor bytes \r\n- [@keep](https://github.com/keep)\r\n"
         with open(target, "w", encoding="utf-8", newline="") as fh:
             fh.write(original)
-        import contextlib, io
+        import contextlib
+        import io
+
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             try:
@@ -279,14 +325,20 @@ class EnvModeTests(unittest.TestCase):
             "# Contributors\r\n\r\n"
             "## Hardware donors\r\n\r\n"
             "- Alice Mac (donated an M1)\r\n\r\n"
-            + BEGIN + "\r\nold-crlf\r\n" + END + "\r\n"
+            + BEGIN
+            + "\r\nold-crlf\r\n"
+            + END
+            + "\r\n"
         )
         registry = uc.render_registry(["alice"])
         new_text, changed = uc.update_contributors_md(donor_file, registry)
         self.assertTrue(changed)
         head = new_text.partition(BEGIN)[0]
         tail = new_text.rpartition(END)[2]
-        self.assertEqual(head, "# Contributors\r\n\r\n## Hardware donors\r\n\r\n- Alice Mac (donated an M1)\r\n\r\n")
+        self.assertEqual(
+            head,
+            "# Contributors\r\n\r\n## Hardware donors\r\n\r\n- Alice Mac (donated an M1)\r\n\r\n",
+        )
         self.assertEqual(tail, "\r\n")
         self.assertNotIn("old-crlf", new_text)
 
@@ -321,16 +373,22 @@ class RefinementTests(unittest.TestCase):
             os.environ.update(old)
 
     def test_cli_check_flag_via_sys_argv(self):
-        api = FakeApi([
-            page([{"login": "alice"}]),
-            page([{"login": "bob"}]),
-        ])
+        api = FakeApi(
+            [
+                page([{"login": "alice"}]),
+                page([{"login": "bob"}]),
+            ]
+        )
         existing = "x\n" + BEGIN + "\nold\n" + END + "\n"
         orig_argv = sys.argv
         sys.argv = ["prog", "--check"]
         try:
-            rc, _, _ = uc.main(get_json=api.get_json, existing_text=existing,
-                               repo="r", owner="joshuaswarren")
+            rc, _, _ = uc.main(
+                get_json=api.get_json,
+                existing_text=existing,
+                repo="r",
+                owner="joshuaswarren",
+            )
         finally:
             sys.argv = orig_argv
         self.assertEqual(rc, 1)
@@ -338,38 +396,56 @@ class RefinementTests(unittest.TestCase):
     def test_check_mode_message_and_zero_rc_when_current(self):
         import contextlib
         import io
-        api = FakeApi([
-            page([{"login": "alice"}]),
-            page([{"user": {"login": "bob"}, "merged_at": "2026-01-01T00:00:00Z"}]),
-        ])
+
+        api = FakeApi(
+            [
+                page([{"login": "alice"}]),
+                page([{"user": {"login": "bob"}, "merged_at": "2026-01-01T00:00:00Z"}]),
+            ]
+        )
         existing = "x\n" + uc.render_registry(["alice", "bob"]) + "\n"
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            rc, _, changed = uc.main(["prog", "--check"], api.get_json,
-                                     existing_text=existing, repo="r", owner="joshuaswarren")
+            rc, _, changed = uc.main(
+                ["prog", "--check"],
+                api.get_json,
+                existing_text=existing,
+                repo="r",
+                owner="joshuaswarren",
+            )
         self.assertEqual((rc, changed), (0, False))
         self.assertIn("registry up to date", buffer.getvalue())
 
     def test_check_mode_message_reports_drift(self):
         import contextlib
         import io
-        api = FakeApi([
-            page([{"login": "alice"}]),
-            page([{"login": "bob"}]),
-        ])
+
+        api = FakeApi(
+            [
+                page([{"login": "alice"}]),
+                page([{"login": "bob"}]),
+            ]
+        )
         existing = "x\n" + BEGIN + "\nold\n" + END + "\n"
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            rc, _, changed = uc.main(["prog", "--check"], api.get_json,
-                                     existing_text=existing, repo="r", owner="joshuaswarren")
+            rc, _, changed = uc.main(
+                ["prog", "--check"],
+                api.get_json,
+                existing_text=existing,
+                repo="r",
+                owner="joshuaswarren",
+            )
         self.assertEqual((rc, changed), (1, True))
         self.assertIn("registry drift detected", buffer.getvalue())
 
 
 class LinkHeaderTests(unittest.TestCase):
     def test_next_link_parsed_from_github_header_format(self):
-        header = '<https://api.github.com/repositories/1/contributors?anon=false&per_page=100&page=2>; rel="next", ' \
-                 '<https://api.github.com/repositories/1/contributors?anon=false&per_page=100&page=5>; rel="last"'
+        header = (
+            '<https://api.github.com/repositories/1/contributors?anon=false&per_page=100&page=2>; rel="next", '
+            '<https://api.github.com/repositories/1/contributors?anon=false&per_page=100&page=5>; rel="last"'
+        )
         self.assertEqual(
             uc._next_link(header),
             "https://api.github.com/repositories/1/contributors?anon=false&per_page=100&page=2",
@@ -400,7 +476,10 @@ class GhostIdentityTests(unittest.TestCase):
 
     def test_merged_pr_bot_author_excluded_via_type_field(self):
         pulls = [
-            {"user": {"login": "PureBot", "type": "Bot"}, "merged_at": "2026-01-01T00:00:00Z"},
+            {
+                "user": {"login": "PureBot", "type": "Bot"},
+                "merged_at": "2026-01-01T00:00:00Z",
+            },
             {"user": {"login": "humanperson"}, "merged_at": "2026-01-02T00:00:00Z"},
         ]
         out = uc.collect_authors([], uc._pr_author_logins(pulls), "o", set())
@@ -409,7 +488,10 @@ class GhostIdentityTests(unittest.TestCase):
 
 class BotTypeTests(unittest.TestCase):
     def test_api_type_bot_field_excluded(self):
-        contributors = [{"login": "ServoBot", "type": "Bot"}, {"login": "NotBot", "type": "User"}]
+        contributors = [
+            {"login": "ServoBot", "type": "Bot"},
+            {"login": "NotBot", "type": "User"},
+        ]
         out = uc.collect_authors(contributors, [], "o", set())
         self.assertEqual(out, ["NotBot"])
 
@@ -431,11 +513,14 @@ class BotTypeTests(unittest.TestCase):
     def test_agent_account_with_user_type_excluded_only_when_configured(self):
         # agent accounts without bot markers are excluded via per-repo
         # EXTRA_EXCLUDE policy, never by guessing from names.
-        out = uc.collect_authors([{"login": "cursoragent", "type": "User"}], [], "o", set())
+        out = uc.collect_authors(
+            [{"login": "cursoragent", "type": "User"}], [], "o", set()
+        )
         self.assertEqual(out, ["cursoragent"])
-        out = uc.collect_authors([{"login": "cursoragent", "type": "User"}], [], "o", {"cursoragent"})
+        out = uc.collect_authors(
+            [{"login": "cursoragent", "type": "User"}], [], "o", {"cursoragent"}
+        )
         self.assertEqual(out, [])
-
 
 
 class MalformedLinkTests(unittest.TestCase):
@@ -444,18 +529,12 @@ class MalformedLinkTests(unittest.TestCase):
         self.assertIsNone(uc._next_link('https://x?page=2> ; rel="next"'))
 
 
-
-
 if __name__ == "__main__":
     unittest.main()
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-
 
 
 if __name__ == "__main__":

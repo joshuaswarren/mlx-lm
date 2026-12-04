@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © 2026 Joshua Warren
 """Maintain the generated contributor registry in CONTRIBUTORS.md.
 
 Sources: non-anonymous commit authors (contributors API) and merged
@@ -8,6 +9,7 @@ fail closed: a partial list is never written. Only the region between the
 generated markers changes; donor and other hand-written sections stay
 byte-identical. Exits non-zero (or refuses to write) on any API failure.
 """
+
 from __future__ import annotations
 
 import json
@@ -90,7 +92,9 @@ def _entry_login(entry):
 def collect_authors(contributors, pr_authors, owner, extra_exclude=()):
     """Deterministic union: case-insensitive dedup, case-insensitive sort,
     first-seen casing wins (contributors API casing is canonical)."""
-    excluded = {name.casefold() for name in ({owner} | DEFAULT_EXCLUDE | set(extra_exclude))}
+    excluded = {
+        name.casefold() for name in ({owner} | DEFAULT_EXCLUDE | set(extra_exclude))
+    }
     seen = {}
     for source in (contributors, pr_authors):
         for entry in source:
@@ -125,7 +129,7 @@ def update_contributors_md(existing, registry):
     end_at = existing.index(END_MARKER)
     if begin_at > end_at:
         raise ValueError("END marker precedes BEGIN marker")
-    new_text = existing[:begin_at] + registry + existing[end_at + len(END_MARKER):]
+    new_text = existing[:begin_at] + registry + existing[end_at + len(END_MARKER) :]
     return new_text, new_text != existing
 
 
@@ -133,6 +137,7 @@ def _write_atomic(path, text):
     """Replace path's content only after the full new content is on disk in
     the same directory; a failed write never truncates the original."""
     import tempfile
+
     directory = os.path.dirname(os.path.abspath(path))
     handle = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", newline="", dir=directory, delete=False
@@ -156,7 +161,7 @@ def _next_link(header_value):
     for part in header_value.split(","):
         segment = part.strip()
         if segment.endswith('rel="next"'):
-            url = segment[:-len('rel="next"')].strip().rstrip(";").strip()
+            url = segment[: -len('rel="next"')].strip().rstrip(";").strip()
             if url.startswith("<") and url.endswith(">"):
                 return url[1:-1]
     return None
@@ -214,9 +219,13 @@ def _pr_author_logins(pulls):
 
 
 def _registry_from_api(get_json, owner, repo, extra_exclude):
-    contributors = fetch_all(get_json, "repos/%s/%s/contributors?anon=false" % (owner, repo))
+    contributors = fetch_all(
+        get_json, "repos/%s/%s/contributors?anon=false" % (owner, repo)
+    )
     pulls = fetch_all(get_json, "repos/%s/%s/pulls?state=closed" % (owner, repo))
-    entries = collect_authors(contributors, _pr_author_logins(pulls), owner, extra_exclude)
+    entries = collect_authors(
+        contributors, _pr_author_logins(pulls), owner, extra_exclude
+    )
     return render_registry(entries), entries
 
 
@@ -234,8 +243,16 @@ def _emit(new_text, changed, destination):
     return 0
 
 
-def main(argv=None, get_json=None, existing_text=None, repo=None, owner=None,
-         extra_exclude=(), contributors_path="CONTRIBUTORS.md", write_to=None):
+def main(
+    argv=None,
+    get_json=None,
+    existing_text=None,
+    repo=None,
+    owner=None,
+    extra_exclude=(),
+    contributors_path="CONTRIBUTORS.md",
+    write_to=None,
+):
     argv = sys.argv[1:] if argv is None else argv
     if get_json is None:
         owner, repo, extra_exclude, contributors_path = _env_settings()
