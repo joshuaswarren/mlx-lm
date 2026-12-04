@@ -353,6 +353,22 @@ class QSAIndexer(nn.Module):
         # Top k of the sum over heads of relu(q.k). Few queries (decode, speculative
         # verify) score all key blocks at once.
         k = min(self.block_topk, n_blocks)
+        indexer_scores = getattr(mx.fast, "indexer_scores", None)
+        indexer_expand = getattr(mx.fast, "indexer_expand", None)
+        if (
+            indexer_scores is not None
+            and indexer_expand is not None
+            and isinstance(offset, int)
+            and pad is None
+            and S <= 16
+        ):
+            # Three dispatches: fused masked scores, argpartition, fused expand.
+            scores = indexer_scores(
+                q, block_keys, offset, r, 1.0 / math.sqrt(self.head_dim)
+            )
+            top = mx.stop_gradient(mx.argpartition(-scores, k - 1, axis=-1)[..., :k])
+            tok, valid = indexer_expand(scores, top, offset, kv_len, r)
+            return tok, mx.stop_gradient(valid)
         step = n_blocks if S <= 16 else max(_TOPK_KEY_BLOCK, k)
         best = ids = None
         for s0 in range(0, n_blocks, step):
