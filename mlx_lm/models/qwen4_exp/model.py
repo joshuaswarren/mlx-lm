@@ -8,6 +8,7 @@ import mlx.nn as nn
 
 from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.pipeline import PipelineMixin
 from mlx_lm.models.qwen4_exp import checkpoint
 from mlx_lm.models.qwen4_exp.config import ModelArgs, TextArgs
 from mlx_lm.models.qwen4_exp.layers import DecoderLayer, GatedResidual, RMSNorm
@@ -60,18 +61,40 @@ class MtpModule(nn.Module):
         return self.hyper_connection_mixer(h), h
 
 
-class Qwen4ExpModel(nn.Module):
+class Qwen4ExpModel(PipelineMixin, nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
         self.hc = args.hc_count
+        self.hidden_size = args.hidden_size
         self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
         self.layers = [
             DecoderLayer(args, layer_idx=i) for i in range(args.num_hidden_layers)
         ]
         # No final norm: the mixer normalizes the streams before it merges them.
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
-        self.first_attention = args.layer_types.index("full_attention")
-        self.first_linear = args.layer_types.index("linear_attention")
+        self.first_attention: int | None = args.layer_types.index("full_attention")
+        self.first_linear: int | None = args.layer_types.index("linear_attention")
+        self._act_dtype = mx.bfloat16
+
+    def pipeline(self, group, split=None):
+        emb = self.embed_tokens
+        if emb is not None:
+            self._act_dtype = (
+                emb.scales.dtype if hasattr(emb, "scales") else emb.weight.dtype
+            )
+        if split is None:
+            super().pipeline(group)
+        else:
+            super().pipeline(group, split=split)
+        held = self.pipeline_layers
+        self.first_attention = next(
+            (i for i, l in enumerate(held) if l.layer_type == "full_attention"),
+            None,
+        )
+        self.first_linear = next(
+            (i for i, l in enumerate(held) if l.layer_type == "linear_attention"),
+            None,
+        )
 
     def __call__(
         self,
@@ -79,31 +102,78 @@ class Qwen4ExpModel(nn.Module):
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
+        held = self.pipeline_layers
         if cache is None:
-            cache = [None] * len(self.layers)
+            cache = [None] * len(held)
         else:
             # A combined cache may carry MTP draft entries at the tail.
-            cache = cache[: len(self.layers)]
+            cache = cache[: len(held)]
 
-        # Each kind of layer shares the mask of its first layer.
-        attn_cache = cache[self.first_attention]
-        mask = create_attention_mask(
-            h, cache=attn_cache[0] if attn_cache is not None else None
+        if self.pipeline_rank == self.pipeline_size - 1:
+            h = (
+                self.embed_tokens(ids)
+                if input_embeddings is None
+                else input_embeddings
+            )
+            h = mx.tile(h, (1, 1, self.hc))
+        else:
+            b, t = (
+                input_embeddings.shape[:2]
+                if input_embeddings is not None
+                else ids.shape[:2]
+            )
+            h = mx.distributed.recv_like(
+                mx.zeros((b, t, self.hc * self.hidden_size), dtype=self._act_dtype),
+                self.pipeline_rank + 1,
+            )
+
+        # Each kind of layer shares the mask of its first held layer.
+        attn_cache = (
+            cache[self.first_attention] if self.first_attention is not None else None
+        )
+        mask = (
+            create_attention_mask(
+                h, cache=attn_cache[0] if attn_cache is not None else None
+            )
+            if self.first_attention is not None
+            else None
         )
         # The deltanet and PLE must skip the padding.
-        conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
+        conv_mask = (
+            create_ssm_mask(h, cache=cache[self.first_linear])
+            if self.first_linear is not None
+            else None
+        )
 
         pos0 = attn_cache[0].offset if attn_cache is not None else 0
-        h = mx.tile(h, (1, 1, self.hc))
-        for layer, c in zip(self.layers, cache, strict=True):
+        for layer, c in zip(held, cache, strict=True):
             h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+
+        if self.pipeline_rank != 0:
+            h = mx.distributed.send(h, (self.pipeline_rank - 1) % self.pipeline_size)
+            if cache and cache[-1] is not None:
+                last = cache[-1]
+                if hasattr(last, "keys") and last.keys is not None:
+                    last.keys = mx.depends(last.keys, h)
+                elif hasattr(last, "caches") and last.caches:
+                    c0 = last.caches[0]
+                    if hasattr(c0, "keys") and c0.keys is not None:
+                        c0.keys = mx.depends(c0.keys, h)
+                elif hasattr(last, "__getitem__") and hasattr(last, "__setitem__"):
+                    c0 = last[0]
+                    if c0 is not None:
+                        if hasattr(c0, "keys") and c0.keys is not None:
+                            c0.keys = mx.depends(c0.keys, h)
+                        else:
+                            last[0] = mx.depends(c0, h)
+        if self.pipeline_size > 1:
+            h = mx.distributed.all_gather(h)[: h.shape[0]]
 
         # Keep the pre-final-mixer multi-stream where the MTP draft head
         # can reach it, prefixed by the previous call's tail stream so a
         # lookup one position behind the window still resolves. Batched
         # calls have per-row offsets; the draft is not batched, so skip.
-        if isinstance(pos0, int):
+        if self.pipeline_size == 1 and isinstance(pos0, int):
             tail, tail_pos = getattr(self, "_draft_tail", (None, None))
             start = pos0 - 1 if tail is not None and tail_pos == pos0 - 1 else pos0
             buf = mx.concatenate([tail, h], 1) if start != pos0 else h
@@ -151,7 +221,7 @@ class Model(nn.Module):
 
     @property
     def layers(self) -> list[DecoderLayer]:
-        return self.model.layers
+        return self.model.pipeline_layers
 
     def make_cache(self) -> list[Any]:
         caches = []
