@@ -18,6 +18,8 @@ _FOLD_ONE = (
     "norm_key.weight",
     "norm_query.weight",
     "norm_conv.weight",
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
 )
 
 _NGRAM_CONSTANTS = (

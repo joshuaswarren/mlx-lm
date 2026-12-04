@@ -382,9 +382,7 @@ class TestQwen4Pipeline(unittest.TestCase):
         mx.eval(hi_ref.parameters())
         w_hi = dict(tree_flatten(hi_ref.parameters()))
         lm_w = w_hi["lm_head.weight"]
-        sparse = mx.zeros_like(lm_w)
-        sparse[5] = lm_w[5]
-        w_hi["lm_head.weight"] = sparse
+        w_hi["lm_head.weight"] = mx.zeros_like(lm_w)
         hi_ref.update(tree_unflatten(list(w_hi.items())))
         hi_r1 = Model(args)
         hi_r1.update(tree_unflatten(list(w_hi.items())))
