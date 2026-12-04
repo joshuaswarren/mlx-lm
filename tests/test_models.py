@@ -981,6 +981,48 @@ class TestModels(unittest.TestCase):
         ]
         self.assertEqual(plain, spec)
 
+    def test_qwen4_exp_gdn_fused_decode(self):
+        # The single-dispatch conv+delta route must match the composed path.
+        if not hasattr(mx.fast, "gdn_conv_delta_update"):
+            self.skipTest("mx.fast.gdn_conv_delta_update not available")
+
+        from mlx_lm.models.cache import ArraysCache
+        from mlx_lm.models.qwen4_exp.layers import GatedDeltaNet
+
+        class Cfg:
+            hidden_size = 2048
+            linear_num_key_heads = 1
+            linear_num_value_heads = 2
+            linear_key_head_dim = 128
+            linear_value_head_dim = 128
+            linear_conv_kernel_dim = 4
+            rms_norm_eps = 1e-6
+            output_gate_type = "sigmoid"
+
+        mx.random.seed(0)
+        lyr = GatedDeltaNet(Cfg)
+        prefill_x = mx.random.normal((1, 4, 2048)).astype(mx.bfloat16)
+        x = mx.random.normal((1, 1, 2048)).astype(mx.bfloat16)
+
+        cache_f = ArraysCache(size=2)
+        lyr(prefill_x, cache=cache_f)
+        out_f = lyr(x, cache=cache_f)
+
+        ref = mx.fast.gdn_conv_delta_update
+        delattr(mx.fast, "gdn_conv_delta_update")
+        try:
+            lyr2 = GatedDeltaNet(Cfg)
+            lyr2.update(lyr.parameters())
+            cache_r = ArraysCache(size=2)
+            lyr2(prefill_x, cache=cache_r)
+            out_r = lyr2(x, cache=cache_r)
+        finally:
+            mx.fast.gdn_conv_delta_update = ref
+
+        self.assertEqual(out_f.dtype, out_r.dtype)
+        self.assertTrue(mx.allclose(out_f, out_r))
+        self.assertTrue(mx.allclose(cache_f[1], cache_r[1]))
+
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
 

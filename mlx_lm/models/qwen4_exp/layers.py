@@ -137,6 +137,42 @@ class GatedDeltaNet(nn.Module):
         )
         if mask is not None:
             mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+        if (
+            S == 1
+            and B == 1
+            and mask is None
+            and cache is not None
+            and cache.lengths is None
+            and cache[1] is not None
+            and mixed_qkv.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+            and self.dk == 128
+            and self.conv_kernel_size == 4
+            and self.key_dim % 128 == 0
+            and self.conv_dim % 128 == 0
+            and hasattr(mx.fast, "gdn_conv_delta_update")
+        ):
+            # One dispatch: conv + SiLU + q/k norm + the gated-delta step.
+            # The sigmoid output gate keeps the composed norm below.
+            inv_scale = self.dk**-0.5
+            out, state, new_conv_state = mx.fast.gdn_conv_delta_update(
+                conv_state,
+                mixed_qkv,
+                self.conv1d.weight,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                cache[1],
+                self.key_dim,
+                inv_scale**2,
+                inv_scale,
+                1e-6,
+            )
+            cache[0] = new_conv_state
+            cache[1] = state
+            cache.advance(S)
+            return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
         if cache is not None:
             n_keep = self.conv_kernel_size - 1

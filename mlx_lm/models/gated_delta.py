@@ -636,12 +636,21 @@ def gated_delta_update(
         Hv, Dv = v.shape[-2:]
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
 
-    if (
-        not use_kernel
-        or mx.default_device() != mx.gpu
-        or not mx.metal.is_available()
-        or k.shape[-1] < 32
-        or k.shape[-1] % 32 != 0
-    ):
+    if not use_kernel or mx.default_device() != mx.gpu:
+        return gated_delta_ops(q, k, v, g, beta, state, mask)
+    if hasattr(mx.fast, "gated_delta_update"):
+        if (
+            q.shape[1] == 1
+            and lower_bound is None
+            and not allow_neg_eigval
+            and hasattr(mx.fast, "gated_delta_update_raw")
+        ):
+            # The decode kernel folds the gate chain into its prologue.
+            return mx.fast.gated_delta_update_raw(
+                q, k, v, a, b, A_log, dt_bias, state, mask
+            )
+        out, st = mx.fast.gated_delta_update(q, k, v, g, beta, state, mask)
+        return out, st
+    if not mx.metal.is_available() or k.shape[-1] < 32 or k.shape[-1] % 32 != 0:
         return gated_delta_ops(q, k, v, g, beta, state, mask)
     return gated_delta_kernel(q, k, v, g, beta, state, mask)
