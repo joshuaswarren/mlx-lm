@@ -950,11 +950,12 @@ class BatchKVCache(_BaseCache):
 
     def finalize(self):
         if self._right_padding is not None:
-            padding = self._right_padding
-            self.keys = dynamic_roll(self.keys, padding[:, None], axis=2)
-            self.values = dynamic_roll(self.values, padding[:, None], axis=2)
-            self.offset = self.offset - padding
-            self.left_padding += padding
+            if self.keys is not None:
+                padding = self._right_padding
+                self.keys = dynamic_roll(self.keys, padding[:, None], axis=2)
+                self.values = dynamic_roll(self.values, padding[:, None], axis=2)
+                self.offset = self.offset - padding
+                self.left_padding += padding
             self._right_padding = None
 
     @property

@@ -522,15 +522,26 @@ def speculative_generate_step(
     y = prompt.astype(mx.uint32)
     prev_tokens = None
 
+    # A draft that is the model's own MTP head rides inside the model's
+    # cache list and needs the trunk's hidden streams, so its prefill and
+    # cache rewinds take a different path below.
+    is_mtp = getattr(draft_model, "_mtp_target", None) is model
+
     # Create the KV cache for generation
     if prompt_cache is None:
         model_cache = make_prompt_cache(model)
-        draft_cache = make_prompt_cache(draft_model)
+        if is_mtp:
+            model_cache, draft_cache = (
+                model_cache[: len(model.layers)],
+                model_cache[len(model.layers) :],
+            )
+        else:
+            draft_cache = make_prompt_cache(draft_model)
     else:
         model_cache = prompt_cache[: len(model.layers)]
         draft_cache = prompt_cache[len(model.layers) :]
 
-    if not can_trim_prompt_cache(model_cache):
+    if not can_trim_prompt_cache(model_cache) and not is_mtp:
         types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
         raise ValueError(
             f"Speculative decoding requires a trimmable prompt cache " f"(got {types})."
@@ -585,8 +596,64 @@ def speculative_generate_step(
             mx.clear_cache()
         return y
 
-    def _rewind_cache(num_draft, num_accept):
-        trim_prompt_cache(model_cache, num_draft - num_accept)
+    def _prefill_mtp(y):
+        # The MTP draft consumes the trunk's hidden streams, so the trunk
+        # leads each chunk and the draft follows on the same tokens.
+        while y.size > 1:
+            n_to_process = min(prefill_step_size, y.size - 1)
+            model(y[:n_to_process][None], cache=model_cache)
+            draft_model(y[:n_to_process][None], cache=draft_cache)
+            quantize_cache_fn(model_cache)
+            quantize_cache_fn(draft_cache)
+            mx.eval([c.state for c in model_cache] + [c.state for c in draft_cache])
+            y = y[n_to_process:]
+            mx.clear_cache()
+        return y
+
+    # Snapshot state the cache cannot trim (e.g. deltanet recurrent
+    # state); KV layers keep the trim path. States are functional values
+    # rebound per step, so holding the references rolls them back safely.
+    def _save_state(cache):
+        saved = []
+        for c in cache:
+            if c.is_trimmable():
+                saved.append(None)
+                continue
+            s = c.state
+            # ArraysCache.state returns a tuple holding its live cache
+            # list; __setitem__ mutates that list, so copy the container
+            # (the arrays inside are rebound, never written in place).
+            saved.append(tuple(list(e) if isinstance(e, list) else e for e in s))
+        return saved
+
+    def _restore_state(cache, saved, n_replay, replay_tokens):
+        for c, s in zip(cache, saved):
+            if s is None:
+                continue
+            c.state = s
+        # Re-run the accepted tokens so the restored state advances to the
+        # acceptance boundary (KV was trimmed ahead of the replay). The
+        # first verify token is always replayed: it was trimmed but stays
+        # in the token stream.
+        model(replay_tokens[: n_replay + 1][None], cache=cache)
+        quantize_cache_fn(cache)
+
+    def _rewind_cache(num_draft, num_accept, saved, verify_tokens):
+        if is_mtp:
+            # Snapshots are single-use: the finally clause may re-enter
+            # after the body's own rewind.
+            if saved is None:
+                return
+            if num_accept < num_draft:
+                # trim_prompt_cache is all-or-nothing: untrimmable
+                # (recurrent state) caches block the whole list, so trim
+                # the trimmable KV caches one by one here.
+                for c in model_cache:
+                    if c.is_trimmable():
+                        c.trim(num_draft + 1)
+                _restore_state(model_cache, saved, num_accept, verify_tokens)
+        else:
+            trim_prompt_cache(model_cache, num_draft - num_accept)
         trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
 
     def _draft_generate(y, num_draft):
@@ -600,13 +667,18 @@ def speculative_generate_step(
         return mx.concatenate(ys)
 
     with mx.stream(stream):
-        draft_y = _prefill(draft_model, draft_cache, y)
-        y = _prefill(model, model_cache, y)
+        if is_mtp:
+            draft_y = y = _prefill_mtp(y)
+        else:
+            draft_y = _prefill(draft_model, draft_cache, y)
+            y = _prefill(model, model_cache, y)
 
         ntoks = 0
         # Set these so the finally block doesn't raise
         num_draft = 0
         n = 0
+        saved = None
+        verify_tokens = None
         try:
             while True:
                 num_draft = min(max_tokens - ntoks, num_draft_tokens)
@@ -616,6 +688,8 @@ def speculative_generate_step(
                         : prev_tokens.size - y.size - num_draft + 1
                     ]
                 y = mx.concatenate([y, draft_tokens])
+                saved = _save_state(model_cache) if is_mtp else None
+                verify_tokens = y
                 tokens, logprobs = _step(model, model_cache, y, num_draft + 1)
                 mx.eval(tokens, draft_tokens)
                 draft_tokens = draft_tokens.tolist()
@@ -650,9 +724,10 @@ def speculative_generate_step(
 
                 if prev_tokens is not None:
                     prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
-                _rewind_cache(num_draft, n)
+                _rewind_cache(num_draft, n, saved, verify_tokens)
+                saved = None
         finally:
-            _rewind_cache(num_draft, n)
+            _rewind_cache(num_draft, n, saved, verify_tokens)
 
 
 def stream_generate(
@@ -2091,9 +2166,16 @@ def main():
         prompt = tokenizer.encode(prompt)
 
     if args.draft_model is not None:
-        draft_model, draft_tokenizer = load(args.draft_model)
-        if draft_tokenizer.vocab_size != tokenizer.vocab_size:
-            raise ValueError("Draft model tokenizer does not match model tokenizer.")
+        if args.draft_model == "mtp":
+            draft_model = getattr(model, "mtp_draft", None)
+            if draft_model is None:
+                raise ValueError("The model has no MTP head.")
+        else:
+            draft_model, draft_tokenizer = load(args.draft_model)
+            if draft_tokenizer.vocab_size != tokenizer.vocab_size:
+                raise ValueError(
+                    "Draft model tokenizer does not match model tokenizer."
+                )
     else:
         draft_model = None
     sampler = make_sampler(
