@@ -6,6 +6,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 try:
     from mlx_lm.kernels import sparse_attention
@@ -706,8 +707,13 @@ class NGramEmbedding(nn.Module):
             offsets.append(total)
             total += s
         self.head_vocab_sizes = sizes
-        # One table per head keeps each checkpoint file small (~6 GB in bf16).
-        self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
+        self.head_dim = head_dim
+        # Host-RAM tables filled by checkpoint.sanitize: ~13 GB of n-gram
+        # weights never enter the Vulkan heap; only the looked-up rows do.
+        self._host_tables = {}
+        self._host_gs = None
+        self._host_bits = None
+        self.ngram_embedding = []
 
         mults = _ngram_multipliers(
             vocab_size=args.vocab_size,
@@ -752,6 +758,28 @@ class NGramEmbedding(nn.Module):
             rows.append(mixed[..., None] % self._sizes[lo : lo + self.heads_per_ngram])
         rows = mx.concatenate(rows, axis=-1)
 
+        if self._host_tables:
+            r = np.asarray(rows)
+            outs = []
+            for h in range(self.ngram_heads):
+                t = self._host_tables[h]
+                idx = r[..., h]
+                w = mx.array(t["weight"][idx])
+                if "weight" in t["_u16"]:
+                    w = w.view(mx.bfloat16)
+                if "scales" in t:
+                    outs.append(
+                        mx.dequantize(
+                            w,
+                            scales=mx.array(t["scales"][idx]).view(mx.bfloat16),
+                            biases=mx.array(t["biases"][idx]).view(mx.bfloat16),
+                            group_size=self._host_gs,
+                            bits=self._host_bits,
+                        )
+                    )
+                else:
+                    outs.append(w)
+            return mx.concatenate(outs, axis=-1)
         return mx.concatenate(
             [table(rows[..., h]) for h, table in enumerate(self.ngram_embedding)],
             axis=-1,
