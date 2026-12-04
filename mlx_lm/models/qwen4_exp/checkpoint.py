@@ -143,7 +143,7 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
     ple_raw = {}
     for k in [k for k in weights if ".ple.ple_embedding.ngram_embedding.shards." in k]:
         v = weights.pop(k)
-        ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype)
+        ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype, v.shape[-1])
         del v
 
     out, experts = {}, {}
@@ -221,7 +221,7 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
 
     # Reassemble per-head PLE host tables from the parked shard arrays.
     ple_tabs = {}
-    for k, (a, u16) in ple_raw.items():
+    for k, meta in ple_raw.items():
         kk = k
         if kk.startswith("model.language_model."):
             kk = "model." + kk[len("model.language_model.") :]
@@ -232,26 +232,27 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         base, name = kk.rsplit(".", 1)
         emb_base, si = base.rsplit(".", 1)
         assert emb_base.endswith("ngram_embedding.shards"), emb_base
-        ple_tabs.setdefault(emb_base, {}).setdefault(name, {})[int(si)] = (a, u16)
+        ple_tabs.setdefault(emb_base, {}).setdefault(name, {})[int(si)] = meta
     for emb_base, by_name in ple_tabs.items():
         lay = int(emb_base.split(".layers.")[1].split(".")[0])
         emb = model.model.layers[lay].ple.ple_embedding
         for name, shard_map in by_name.items():
             i0 = sorted(shard_map)[0]
             shards = [shard_map[i][0] for i in sorted(shard_map)]
+            cols = shard_map[i0][2]
             for h, tbl in enumerate(_np_split_rows(shards, emb.head_vocab_sizes)):
                 t = emb._host_tables.setdefault(h, {})
                 t[name] = tbl
                 t.setdefault("_dtypes", {})[name] = shard_map[i0][1]
+                t.setdefault("_cols", {})[name] = cols
         if emb._host_tables:
             emb.ngram_embedding.clear()
         if "scales" in emb._host_tables[0]:
-            # Parked arrays are uint8 views: shape (rows, cols, itemsize).
             emb._host_gs = (
-                emb.head_dim // emb._host_tables[0]["scales"].shape[-2]
+                emb.head_dim // emb._host_tables[0]["_cols"]["scales"]
             )
             emb._host_bits = (
-                emb._host_tables[0]["weight"].shape[-2] * 32 // emb.head_dim
+                emb._host_tables[0]["_cols"]["weight"] * 32 // emb.head_dim
             )
 
     return out
