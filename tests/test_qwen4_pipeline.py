@@ -525,6 +525,194 @@ class TestQwen4Pipeline(unittest.TestCase):
         ]
         self.assertEqual(out2, plain2)
 
+    def test_fused_gdn_verify_checkpoints(self):
+        # When mx.fast.gdn_conv_delta_update is available (e.g. Vulkan/omarchy-mlx),
+        # S>1 verify steps with _spec_history must loop the fused op per token so
+        # outputs and per-token conv/recurrent checkpoints match sequential S==1
+        # decode bit-for-bit.
+        import mlx.nn as nn
+        from mlx_lm.models.cache import ArraysCache
+        from mlx_lm.models.qwen4_exp.layers import (
+            GatedDeltaNet,
+            gated_delta_update,
+            normalize_qk,
+        )
+
+        mx.random.seed(11)
+        args = _tiny_args(2, mtp_layers=0).text
+        args.hidden_size = 256
+        args.linear_key_head_dim = 128
+        args.linear_value_head_dim = 128
+        args.linear_num_key_heads = 1
+        args.linear_num_value_heads = 2
+        args.linear_conv_kernel_dim = 4
+        gdn = GatedDeltaNet(args)
+        gdn.set_dtype(mx.bfloat16)
+        mx.eval(gdn.parameters())
+
+        calls = 0
+
+        def fake_fused(
+            conv_state,
+            mixed_qkv,
+            conv_w,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            key_dim,
+            q_scale,
+            k_scale,
+            eps,
+        ):
+            nonlocal calls
+            calls += 1
+            conv_in = mx.concatenate([conv_state, mixed_qkv], axis=1)
+            new_cs = conv_in[:, 1:, :]
+            conv_out = nn.silu(gdn.conv1d(conv_in))
+            q, k, v = mx.split(conv_out, [key_dim, 2 * key_dim], axis=-1)
+            q = q.reshape(1, 1, gdn.n_k, gdn.dk)
+            k = k.reshape(1, 1, gdn.n_k, gdn.dk)
+            v = v.reshape(1, 1, gdn.n_v, gdn.dv)
+            q, k = normalize_qk(q, k, inv_scale=k_scale, eps=eps)
+            out, st = gated_delta_update(
+                q,
+                k,
+                v,
+                a=a,
+                b=b,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                state=state,
+                mask=None,
+                use_kernel=False,
+            )
+            return out, st, new_cs
+
+        c_seq = ArraysCache(2)
+        c_ver = ArraysCache(2)
+        # Prime both caches with an initial token so cache[1] is non-None.
+        x0 = mx.random.normal((1, 1, 256)).astype(mx.bfloat16)
+        _ = gdn(x0, None, c_seq)
+        _ = gdn(x0, None, c_ver)
+        mx.eval(c_seq.state, c_ver.state)
+
+        x_ver = mx.random.normal((1, 3, 256)).astype(mx.bfloat16)
+        mx.eval(x_ver)
+
+        with (
+            mock.patch.object(
+                mx.fast, "gdn_conv_delta_update", fake_fused, create=True
+            ),
+            mock.patch.object(mx, "default_device", return_value=mx.gpu),
+        ):
+            seq_outs, seq_cs, seq_st = [], [], []
+            for t in range(3):
+                yt = gdn(x_ver[:, t : t + 1], None, c_seq)
+                mx.eval(yt, c_seq.state)
+                seq_outs.append(yt)
+                seq_cs.append(c_seq[0])
+                seq_st.append(c_seq[1])
+            self.assertEqual(calls, 3)
+
+            calls = 0
+            c_ver._spec_history = [None, None]
+            y_ver = gdn(x_ver, None, c_ver)
+            mx.eval(y_ver, c_ver.state, c_ver._spec_history)
+            self.assertEqual(calls, 3)
+
+        self.assertTrue(mx.array_equal(y_ver, mx.concatenate(seq_outs, axis=1)).item())
+        self.assertTrue(mx.array_equal(c_ver[0], c_seq[0]).item())
+        self.assertTrue(mx.array_equal(c_ver[1], c_seq[1]).item())
+        for t in range(3):
+            self.assertTrue(mx.array_equal(c_ver._spec_history[0][t], seq_cs[t]).item())
+            self.assertTrue(mx.array_equal(c_ver._spec_history[1][t], seq_st[t]).item())
+
+    def test_draft_last_only_and_greedy_skips_logsumexp(self):
+        mx.random.seed(13)
+        args = _tiny_args(4, mtp_layers=1)
+        m = Model(args)
+        mx.eval(m.parameters())
+
+        # 1. MtpDraftModel(..., last_only=True) on L=2 produces exact last-token
+        # logits while passing only 1 position into lm_head.
+        prompt = mx.array([[2, 5, 7, 11]], dtype=mx.uint32)
+        c_full = m.make_cache()
+        c_last = m.make_cache()
+        _ = m(prompt, cache=c_full[: len(m.layers)])
+        _ = m(prompt, cache=c_last[: len(m.layers)])
+        # Prime draft cache with positions 0..1 (length 2).
+        d_full = m.mtp_draft
+        _ = d_full(prompt[:, 1:3], cache=c_full[len(m.layers) :])
+        _ = d_full(prompt[:, 1:3], cache=c_last[len(m.layers) :])
+        mx.eval([c.state for c in c_full], [c.state for c in c_last])
+
+        inp2 = mx.array([[11, 13]], dtype=mx.uint32)
+        seen_shapes = []
+        orig_head = m.lm_head
+
+        def spy_head(x):
+            seen_shapes.append(tuple(x.shape))
+            return orig_head(x)
+
+        m.lm_head = spy_head
+        try:
+            logits_full = d_full(inp2, cache=c_full[len(m.layers) :], last_only=False)
+            logits_last = d_full(inp2, cache=c_last[len(m.layers) :], last_only=True)
+            mx.eval(logits_full, logits_last)
+        finally:
+            m.lm_head = orig_head
+
+        self.assertEqual(
+            seen_shapes,
+            [(1, 2, args.text.hidden_size), (1, 1, args.text.hidden_size)],
+        )
+        self.assertEqual(logits_last.shape, (1, 1, args.text.vocab_size))
+        self.assertTrue(mx.allclose(logits_last, logits_full[:, -1:], atol=1e-5).item())
+
+        # 2. Greedy speculative_generate_step still yields exact lazy logprobs
+        # matching generate_step when evaluated, and skips logsumexp in
+        # _draft_step (only verify calls construct lazy logprobs).
+        p1 = mx.array([2, 5, 7, 11, 13], dtype=mx.uint32)
+        lse_calls = 0
+        orig_lse = mx.logsumexp
+
+        def counting_lse(*a, **kw):
+            nonlocal lse_calls
+            lse_calls += 1
+            return orig_lse(*a, **kw)
+
+        with mock.patch.object(mx, "logsumexp", counting_lse):
+            spec_out = [
+                (int(t), lp, bool(fd))
+                for t, lp, fd in speculative_generate_step(
+                    p1,
+                    m,
+                    m.mtp_draft,
+                    stream=mx.cpu,
+                    num_draft_tokens=2,
+                    max_tokens=6,
+                    sampler=greedy_sampler,
+                )
+            ]
+        verify_steps = sum(1 for _, _, fd in spec_out if not fd) + (
+            1 if spec_out[-1][2] else 0
+        )
+        # Only verify steps build lazy logprobs; zero logsumexp nodes from draft steps.
+        self.assertEqual(lse_calls, verify_steps)
+
+        plain_out = [
+            (int(t), lp)
+            for t, lp in generate_step(
+                p1, m, stream=mx.cpu, max_tokens=6, sampler=greedy_sampler
+            )
+        ]
+        self.assertEqual([t for t, _, _ in spec_out], [t for t, _ in plain_out])
+        for (_, lp_s, _), (_, lp_p) in zip(spec_out, plain_out):
+            mx.eval(lp_s, lp_p)
+            self.assertTrue(mx.allclose(lp_s, lp_p, atol=1e-4).item())
+
 
 if __name__ == "__main__":
     unittest.main()

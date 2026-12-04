@@ -566,7 +566,10 @@ def speculative_generate_step(
                 logits = processor(tokens, logits)
 
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-        y = sampler(logprobs)
+        # Greedy argmax is shift-invariant; feeding logits directly avoids
+        # materializing the full-vocab logsumexp when callers only eval tokens,
+        # while still returning exact lazy logprobs.
+        y = greedy_sampler(logits) if sampler is greedy_sampler else sampler(logprobs)
         return y, logprobs
 
     def _step(model, cache, y, n_predict=1):
@@ -730,6 +733,21 @@ def speculative_generate_step(
             trim_prompt_cache(model_cache, num_draft - num_accept)
         trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
 
+    def _draft_step(y):
+        if not logits_processors:
+            logits = (
+                draft_model(y[None], cache=draft_cache, last_only=True)
+                if is_mtp
+                else draft_model(y[None], cache=draft_cache)
+            )[:, -1, :]
+            quantize_cache_fn(draft_cache)
+            if sampler is greedy_sampler:
+                return greedy_sampler(logits)
+            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            return sampler(logprobs)
+        y, _ = _step(draft_model, draft_cache, y)
+        return y
+
     def _draft_generate(y, num_draft):
         if num_draft == 0:
             return mx.array([], mx.uint32)
@@ -737,7 +755,7 @@ def speculative_generate_step(
             if pipeline_rank == 0:
                 ys = []
                 for _ in range(num_draft):
-                    y, _ = _step(draft_model, draft_cache, y)
+                    y = _draft_step(y)
                     mx.async_eval(y)
                     ys.append(y)
                 draft_tokens = mx.concatenate(ys).reshape((num_draft,))
@@ -749,7 +767,7 @@ def speculative_generate_step(
             ].astype(mx.uint32)
         ys = []
         for _ in range(num_draft):
-            y, _ = _step(draft_model, draft_cache, y)
+            y = _draft_step(y)
             mx.async_eval(y)
             ys.append(y)
         return mx.concatenate(ys)
@@ -787,17 +805,51 @@ def speculative_generate_step(
                             tokens.reshape((num_draft + 1,)).astype(mx.int32)
                         )[: num_draft + 1].astype(mx.uint32)
                     else:
-                        logits = model(y[None], cache=model_cache)
-                        logits = logits[:, -(num_draft + 1) :, :]
-                        quantize_cache_fn(model_cache)
-                        logprobs = (
-                            logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-                        ).squeeze(0)
-                        tokens = mx.distributed.all_gather(
-                            mx.depends(
-                                mx.zeros((num_draft + 1,), dtype=mx.int32), logprobs
+                        text_args = getattr(
+                            getattr(model, "args", None),
+                            "text",
+                            getattr(model, "args", None),
+                        )
+                        tied = bool(getattr(text_args, "tie_word_embeddings", False))
+                        can_split_head = inner is not model and (
+                            (tied and getattr(inner, "embed_tokens", None) is not None)
+                            or (
+                                not tied
+                                and getattr(model, "lm_head", None) is not None
                             )
-                        )[: num_draft + 1].astype(mx.uint32)
+                        )
+                        if can_split_head:
+                            out = inner(y[None], cache=model_cache)
+                            quantize_cache_fn(model_cache)
+                            out_pred = out[:, -(num_draft + 1) :, :]
+                            logits = (
+                                inner.embed_tokens.as_linear(out_pred)
+                                if tied
+                                else model.lm_head(out_pred)
+                            )
+                            logprobs = (
+                                logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                            ).squeeze(0)
+                            # Depend on the post-all_gather trunk hidden state so
+                            # follower ranks skip lm_head + logsumexp unless the
+                            # caller explicitly evaluates logprobs.
+                            tokens = mx.distributed.all_gather(
+                                mx.depends(
+                                    mx.zeros((num_draft + 1,), dtype=mx.int32), out
+                                )
+                            )[: num_draft + 1].astype(mx.uint32)
+                        else:
+                            logits = model(y[None], cache=model_cache)
+                            logits = logits[:, -(num_draft + 1) :, :]
+                            quantize_cache_fn(model_cache)
+                            logprobs = (
+                                logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                            ).squeeze(0)
+                            tokens = mx.distributed.all_gather(
+                                mx.depends(
+                                    mx.zeros((num_draft + 1,), dtype=mx.int32), logits
+                                )
+                            )[: num_draft + 1].astype(mx.uint32)
                 else:
                     tokens, logprobs = _step(model, model_cache, y, num_draft + 1)
                 mx.eval(tokens, draft_tokens)

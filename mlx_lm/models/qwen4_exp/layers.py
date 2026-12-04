@@ -138,8 +138,19 @@ class GatedDeltaNet(nn.Module):
         )
         if mask is not None:
             mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+        rec = (
+            getattr(cache, "_spec_history", None)
+            if (
+                cache is not None
+                and B == 1
+                and S > 1
+                and mask is None
+                and cache.lengths is None
+            )
+            else None
+        )
         if (
-            S == 1
+            (S == 1 or rec is not None)
             and B == 1
             and mask is None
             and cache is not None
@@ -153,39 +164,55 @@ class GatedDeltaNet(nn.Module):
             and self.conv_dim % 128 == 0
             and hasattr(mx.fast, "gdn_conv_delta_update")
         ):
-            # One dispatch: conv + SiLU + q/k norm + the gated-delta step.
-            # The sigmoid output gate keeps the composed norm below.
+            # One dispatch per step: conv + SiLU + q/k norm + the gated-delta step.
+            # Using the same fused op per token during T=K+1 verify (rec is not None)
+            # preserves fused speed and bit-identical numerics vs S==1 decode.
             inv_scale = self.dk**-0.5
-            out, state, new_conv_state = mx.fast.gdn_conv_delta_update(
-                conv_state,
-                mixed_qkv,
-                self.conv1d.weight,
-                a,
-                b,
-                self.A_log,
-                self.dt_bias,
-                cache[1],
-                self.key_dim,
-                inv_scale**2,
-                inv_scale,
-                1e-6,
-            )
+            if S == 1:
+                out, state, new_conv_state = mx.fast.gdn_conv_delta_update(
+                    conv_state,
+                    mixed_qkv,
+                    self.conv1d.weight,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    cache[1],
+                    self.key_dim,
+                    inv_scale**2,
+                    inv_scale,
+                    1e-6,
+                )
+            else:
+                ys, conv_states, states = [], [], []
+                new_conv_state = conv_state
+                state = cache[1]
+                for t in range(S):
+                    yt, state, new_conv_state = mx.fast.gdn_conv_delta_update(
+                        new_conv_state,
+                        mixed_qkv[:, t : t + 1],
+                        self.conv1d.weight,
+                        a[:, t : t + 1],
+                        b[:, t : t + 1],
+                        self.A_log,
+                        self.dt_bias,
+                        state,
+                        self.key_dim,
+                        inv_scale**2,
+                        inv_scale,
+                        1e-6,
+                    )
+                    ys.append(yt)
+                    conv_states.append(new_conv_state)
+                    states.append(state)
+                out = mx.concatenate(ys, axis=1)
+                rec[0] = conv_states
+                rec[1] = states
             cache[0] = new_conv_state
             cache[1] = state
             cache.advance(S)
             return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
-        rec = (
-            getattr(cache, "_spec_history", None)
-            if (
-                cache is not None
-                and B == 1
-                and S > 1
-                and mask is None
-                and cache.lengths is None
-            )
-            else None
-        )
         if cache is not None:
             n_keep = self.conv_kernel_size - 1
             if rec is not None:
