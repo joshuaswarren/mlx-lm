@@ -48,10 +48,12 @@ class MtpModule(nn.Module):
         ids: mx.array,
         hidden: mx.array,
         cache: Any | None = None,
+        embed_tokens: Any | None = None,
     ) -> tuple[mx.array, mx.array]:
         B, L = ids.shape
         d = hidden.shape[-1] // self.hc
-        emb = self.fc_embedding(self.pre_fc_norm_embedding(self._embed_tokens(ids)))
+        emb_layer = embed_tokens if embed_tokens is not None else self._embed_tokens
+        emb = self.fc_embedding(self.pre_fc_norm_embedding(emb_layer(ids)))
         h = self.pre_fc_norm_hidden(hidden).reshape(B, L, self.hc, d)
         h = self.fc_hidden(h)
         # Unit-weight combine of the embedding branch into every stream.
@@ -77,6 +79,7 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
         self.first_attention: int | None = args.layer_types.index("full_attention")
         self.first_linear: int | None = args.layer_types.index("linear_attention")
+        self._rank0_has_attention: bool = self.first_attention is not None
 
     def pipeline(self, group, split=None):
         emb = self.embed_tokens
@@ -84,10 +87,17 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
             self._act_dtype = (
                 emb.scales.dtype if hasattr(emb, "scales") else emb.weight.dtype
             )
+        all_layers = list(self.layers)
         if split is None:
             super().pipeline(group)
+            base, extra = divmod(len(all_layers), group.size())
+            rank0_count = base + (1 if extra > 0 else 0)
         else:
             super().pipeline(group, split=split)
+            rank0_count = split[0]
+        self._rank0_has_attention = any(
+            l.layer_type == "full_attention" for l in all_layers[-rank0_count:]
+        )
         held = self.pipeline_layers
         self.first_attention = next(
             (i for i, l in enumerate(held) if l.layer_type == "full_attention"),
@@ -147,6 +157,19 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         for layer, c in zip(held, cache, strict=True):
             h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
 
+        # Keep the pre-final-mixer multi-stream where the MTP draft head
+        # can reach it, prefixed by the previous call's tail stream so a
+        # lookup one position behind the window still resolves. Captured on
+        # rank 0 before all_gather so prefill/replay never force an unmatched
+        # gather on lazy transports. Batched calls have per-row offsets; the
+        # draft is not batched, so skip.
+        if self.pipeline_rank == 0 and isinstance(pos0, int):
+            tail, tail_pos = getattr(self, "_draft_tail", (None, None))
+            start = pos0 - 1 if tail is not None and tail_pos == pos0 - 1 else pos0
+            buf = mx.concatenate([tail, h], 1) if start != pos0 else h
+            self._draft_buf = (start, buf)
+            self._draft_tail = (h[:, -1:], pos0 + h.shape[1] - 1)
+
         if self.pipeline_rank != 0:
             h = mx.distributed.send(h, (self.pipeline_rank - 1) % self.pipeline_size)
             if cache and cache[-1] is not None:
@@ -166,17 +189,6 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
                             last[0] = mx.depends(c0, h)
         if self.pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]
-
-        # Keep the pre-final-mixer multi-stream where the MTP draft head
-        # can reach it, prefixed by the previous call's tail stream so a
-        # lookup one position behind the window still resolves. Batched
-        # calls have per-row offsets; the draft is not batched, so skip.
-        if self.pipeline_size == 1 and isinstance(pos0, int):
-            tail, tail_pos = getattr(self, "_draft_tail", (None, None))
-            start = pos0 - 1 if tail is not None and tail_pos == pos0 - 1 else pos0
-            buf = mx.concatenate([tail, h], 1) if start != pos0 else h
-            self._draft_buf = (start, buf)
-            self._draft_tail = (h[:, -1:], pos0 + h.shape[1] - 1)
 
         return self.hyper_connection_mixer(h)
 
@@ -231,18 +243,41 @@ class Model(nn.Module):
                 # conv state and n-gram context.
                 caches.append(ArraysCache(2 if layer.ple is None else 4))
         # The MTP draft layer's caches ride at the tail of the list so a
-        # combined prompt cache slices them off at len(model.layers).
-        if getattr(self, "mtp", None) is not None:
+        # combined prompt cache slices them off at len(model.layers). Only
+        # the final pipeline stage (rank 0) runs the MTP head.
+        if (
+            getattr(self, "mtp", None) is not None
+            and self.model.pipeline_rank == 0
+            and (
+                self.model.pipeline_size == 1
+                or getattr(self.model, "_rank0_has_attention", True)
+            )
+        ):
             caches.append(CacheList(KVCache(), KVCache()))
         return caches
 
     @property
     def mtp_draft(self) -> "MtpDraftModel | None":
-        if getattr(self, "mtp", None) is None:
+        if self.model.pipeline_size > 1 and not getattr(
+            self.model, "_rank0_has_attention", True
+        ):
             return None
-        draft = getattr(self, "_mtp_draft", None)
+        if self.model.pipeline_rank == 0:
+            if getattr(self, "mtp", None) is None:
+                return None
+            if self.model.embed_tokens is None:
+                raise RuntimeError(
+                    "MTP drafting on pipeline rank 0 requires embed_tokens"
+                )
+            # Rebind after nn.quantize/load_weights so the MTP head uses the
+            # quantized trunk embedding instead of the stale pre-quant copy.
+            self.mtp._embed_tokens = self.model.embed_tokens
+        elif self.args.text.mtp_num_hidden_layers <= 0:
+            return None
+        draft = self.__dict__.get("_mtp_draft")
         if draft is None:
-            draft = self._mtp_draft = MtpDraftModel(self)
+            draft = MtpDraftModel(self)
+            object.__setattr__(self, "_mtp_draft", draft)
         return draft
 
 
@@ -257,11 +292,20 @@ class MtpDraftModel(nn.Module):
     multi-stream output once positions run past the trunk's window.
     """
 
+    supports_pipeline = True
+
     def __init__(self, model: "Model"):
         super().__init__()
-        self._mtp_target = model  # marker for speculative_generate_step
-        self.model = model
-        self.layers = model.mtp.layers
+        # Keep back-references out of nn.Module's dict so tree_reduce (e.g.
+        # wired_limit on Metal) never recurses through model <-> _mtp_draft.
+        object.__setattr__(self, "_mtp_target", model)
+        object.__setattr__(self, "model", model)
+        self.layers = (
+            model.mtp.layers
+            if model.model.pipeline_rank == 0
+            and getattr(model, "mtp", None) is not None
+            else []
+        )
         self._own = None
         self._own_pos = -1
         self._zero = None
@@ -292,11 +336,16 @@ class MtpDraftModel(nn.Module):
         return parts[0] if len(parts) == 1 else mx.concatenate(parts, 1)
 
     def __call__(self, inputs: mx.array, cache: list[Any] | None = None) -> mx.array:
+        if self.model.model.pipeline_rank != 0:
+            raise RuntimeError("MtpDraftModel only runs on pipeline rank 0")
         mtp = self.model.mtp
         c = cache[0] if cache is not None else None
         doff = c[0].offset if c is not None else 0
+        if doff == 0:
+            self._own = None
+            self._own_pos = -1
         hidden = self._hidden_for(doff, inputs.shape[1])
-        out, multi = mtp(inputs, hidden, c)
+        out, multi = mtp(inputs, hidden, c, embed_tokens=self.model.model.embed_tokens)
         self._own = multi[:, -1:]
         self._own_pos = doff + inputs.shape[1] - 1
         if self.model.args.text.tie_word_embeddings:
