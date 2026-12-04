@@ -246,9 +246,12 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         if emb._host_tables:
             emb.ngram_embedding.clear()
         if "scales" in emb._host_tables[0]:
-            emb._host_gs = emb.head_dim // emb._host_tables[0]["scales"].shape[-1]
+            # Parked arrays are uint8 views: shape (rows, cols, itemsize).
+            emb._host_gs = (
+                emb.head_dim // emb._host_tables[0]["scales"].shape[-2]
+            )
             emb._host_bits = (
-                emb._host_tables[0]["weight"].shape[-1] * 32 // emb.head_dim
+                emb._host_tables[0]["weight"].shape[-2] * 32 // emb.head_dim
             )
 
     return out
