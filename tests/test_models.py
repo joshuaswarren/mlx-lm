@@ -957,6 +957,30 @@ class TestModels(unittest.TestCase):
             alone = model(mx.concatenate([x, step[:1]], axis=1))[:, -1:]
             self.assertTrue(mx.allclose(out[i : i + 1], alone, atol=1e-4))
 
+        # Native MTP speculative decoding must produce identical tokens.
+        from mlx_lm.generate import generate_step, speculative_generate_step
+        from mlx_lm.sample_utils import greedy_sampler
+
+        prompt = mx.array(list(range(10, 18)), dtype=mx.uint32)
+        plain = [
+            int(t)
+            for t, _ in generate_step(
+                prompt, model, max_tokens=16, sampler=greedy_sampler
+            )
+        ]
+        spec = [
+            int(t)
+            for t, _, _ in speculative_generate_step(
+                prompt,
+                model,
+                model.mtp_draft,
+                num_draft_tokens=3,
+                max_tokens=16,
+                sampler=greedy_sampler,
+            )
+        ]
+        self.assertEqual(plain, spec)
+
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
 

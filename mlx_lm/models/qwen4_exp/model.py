@@ -21,12 +21,17 @@ __all__ = [
 class MtpModule(nn.Module):
     """The MTP draft head of an oQ4e-mtp checkpoint.
 
-    Binds `mtp.*` weights so a strict load keeps them; the draft-step
-    forward for speculative decoding is wired separately.
+    One draft step: the backbone's pre-final-mixer multi-stream and the
+    new token's embedding are normed and projected (``fc_hidden`` per
+    stream, ``fc_embedding`` for the token), combined into every stream
+    with unit weight, then run through a single full-attention layer and
+    the mixer's gated mean. Returns the collapsed stream for the LM head
+    and the multi-stream for the next draft step (scheme A).
     """
 
     def __init__(self, args: TextArgs):
         super().__init__()
+        self.hc = args.hc_count
         d = args.hidden_size
         attn_idx = args.layer_types.index("full_attention")
         self.pre_fc_norm_embedding = RMSNorm(d, eps=args.rms_norm_eps)
@@ -35,6 +40,24 @@ class MtpModule(nn.Module):
         self.fc_hidden = nn.Linear(d, d, bias=False)
         self.layers = [DecoderLayer(args, layer_idx=attn_idx)]
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
+        self.embed_tokens = None  # bound to the trunk embedding by Model
+
+    def __call__(
+        self,
+        ids: mx.array,
+        hidden: mx.array,
+        cache: Any | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        B, L = ids.shape
+        d = hidden.shape[-1] // self.hc
+        emb = self.fc_embedding(self.pre_fc_norm_embedding(self.embed_tokens(ids)))
+        h = self.pre_fc_norm_hidden(hidden).reshape(B, L, self.hc, d)
+        h = self.fc_hidden(h)
+        # Unit-weight combine of the embedding branch into every stream.
+        h = (h + emb[..., None, :]).reshape(B, L, -1)
+        mask = create_attention_mask(h, cache=cache[0] if cache is not None else None)
+        h = self.layers[0](h, mask=mask, conv_mask=None, cache=cache, ids=ids)
+        return self.hyper_connection_mixer(h), h
 
 
 class Qwen4ExpModel(nn.Module):
@@ -59,6 +82,9 @@ class Qwen4ExpModel(nn.Module):
         h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
         if cache is None:
             cache = [None] * len(self.layers)
+        else:
+            # A combined cache may carry MTP draft entries at the tail.
+            cache = cache[: len(self.layers)]
 
         # Each kind of layer shares the mask of its first layer.
         attn_cache = cache[self.first_attention]
@@ -68,9 +94,22 @@ class Qwen4ExpModel(nn.Module):
         # The deltanet and PLE must skip the padding.
         conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
 
+        pos0 = attn_cache[0].offset if attn_cache is not None else 0
         h = mx.tile(h, (1, 1, self.hc))
         for layer, c in zip(self.layers, cache, strict=True):
             h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+
+        # Keep the pre-final-mixer multi-stream where the MTP draft head
+        # can reach it, prefixed by the previous call's tail stream so a
+        # lookup one position behind the window still resolves. Batched
+        # calls have per-row offsets; the draft is not batched, so skip.
+        if isinstance(pos0, int):
+            tail, tail_pos = getattr(self, "_draft_tail", (None, None))
+            start = pos0 - 1 if tail is not None and tail_pos == pos0 - 1 else pos0
+            buf = mx.concatenate([tail, h], 1) if start != pos0 else h
+            self._draft_buf = (start, buf)
+            self._draft_tail = (h[:, -1:], pos0 + h.shape[1] - 1)
+
         return self.hyper_connection_mixer(h)
 
 
@@ -82,6 +121,7 @@ class Model(nn.Module):
         self.model = Qwen4ExpModel(args.text)
         if args.text.mtp_num_hidden_layers > 0:
             self.mtp = MtpModule(args.text)
+            self.mtp.embed_tokens = self.model.embed_tokens
         if not args.text.tie_word_embeddings:
             self.lm_head = nn.Linear(
                 args.text.hidden_size, args.text.vocab_size, bias=False
@@ -122,4 +162,75 @@ class Model(nn.Module):
                 # The deltanet conv and recurrent state; a PLE layer adds its
                 # conv state and n-gram context.
                 caches.append(ArraysCache(2 if layer.ple is None else 4))
+        # The MTP draft layer's caches ride at the tail of the list so a
+        # combined prompt cache slices them off at len(model.layers).
+        if getattr(self, "mtp", None) is not None:
+            caches.append(CacheList(KVCache(), KVCache()))
         return caches
+
+    @property
+    def mtp_draft(self) -> "MtpDraftModel | None":
+        if getattr(self, "mtp", None) is None:
+            return None
+        draft = getattr(self, "_mtp_draft", None)
+        if draft is None:
+            draft = self._mtp_draft = MtpDraftModel(self)
+        return draft
+
+
+class MtpDraftModel(nn.Module):
+    """Adapts a model's MTP head to the ``speculative_generate_step``
+    draft-model interface: token ids in, logits out, cache slice in.
+
+    The trunk records its pre-final-mixer multi-stream in
+    ``Qwen4ExpModel._draft_buf`` each call; this resolves the hidden
+    input for every drafted position from that buffer, from a zero
+    stream (position -1), or from the previous draft step's own
+    multi-stream output once positions run past the trunk's window.
+    """
+
+    def __init__(self, model: "Model"):
+        super().__init__()
+        self._mtp_target = model  # marker for speculative_generate_step
+        self.model = model
+        self.layers = model.mtp.layers
+        self._own = None
+        self._own_pos = -1
+        self._zero = None
+
+    def _hidden_for(self, doff: int, n_in: int) -> mx.array:
+        start, buf = self.model.model._draft_buf
+        parts = []
+        j = 0
+        while j < n_in:
+            p = doff + j - 1
+            if p < 0:
+                if self._zero is None:
+                    self._zero = mx.zeros((1, 1, buf.shape[-1]), dtype=buf.dtype)
+                parts.append(self._zero)
+                j += 1
+            elif p == self._own_pos and self._own is not None:
+                # The draft chains on its own previous multi-stream: the
+                # trunk's stream at positions past the acceptance boundary
+                # was computed from rejected tokens and is stale.
+                parts.append(self._own)
+                j += 1
+            elif start <= p < start + buf.shape[1]:
+                end = min(j + (start + buf.shape[1] - p), n_in)
+                parts.append(buf[:, p - start : p - start + (end - j)])
+                j = end
+            else:
+                raise ValueError(f"MTP draft: no hidden stream for position {p}")
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts, 1)
+
+    def __call__(self, inputs: mx.array, cache: list[Any] | None = None) -> mx.array:
+        mtp = self.model.mtp
+        c = cache[0] if cache is not None else None
+        doff = c[0].offset if c is not None else 0
+        hidden = self._hidden_for(doff, inputs.shape[1])
+        out, multi = mtp(inputs, hidden, c)
+        self._own = multi[:, -1:]
+        self._own_pos = doff + inputs.shape[1] - 1
+        if self.model.args.text.tie_word_embeddings:
+            return self.model.model.embed_tokens.as_linear(out)
+        return self.model.lm_head(out)
