@@ -62,6 +62,9 @@ class MtpModule(nn.Module):
 
 
 class Qwen4ExpModel(PipelineMixin, nn.Module):
+    # Class default: an instance Dtype attribute cannot be deepcopied.
+    _act_dtype = mx.bfloat16
+
     def __init__(self, args: TextArgs):
         super().__init__()
         self.hc = args.hc_count
@@ -74,7 +77,6 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
         self.first_attention: int | None = args.layer_types.index("full_attention")
         self.first_linear: int | None = args.layer_types.index("linear_attention")
-        self._act_dtype = mx.bfloat16
 
     def pipeline(self, group, split=None):
         emb = self.embed_tokens
