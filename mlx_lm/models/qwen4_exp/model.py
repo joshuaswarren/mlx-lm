@@ -30,7 +30,7 @@ class MtpModule(nn.Module):
         d = args.hidden_size
         attn_idx = args.layer_types.index("full_attention")
         self.pre_fc_norm_embedding = RMSNorm(d, eps=args.rms_norm_eps)
-        self.pre_fc_norm_hidden = RMSNorm(d, eps=args.rms_norm_eps)
+        self.pre_fc_norm_hidden = RMSNorm(d * args.hc_count, eps=args.rms_norm_eps)
         self.fc_embedding = nn.Linear(d, d, bias=False)
         self.fc_hidden = nn.Linear(d, d, bias=False)
         self.layers = [DecoderLayer(args, layer_idx=attn_idx)]
