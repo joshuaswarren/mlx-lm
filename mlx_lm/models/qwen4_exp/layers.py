@@ -496,6 +496,11 @@ class Attention(nn.Module):
                 return out[None]
         B, H, S, _ = q.shape
         if S == 1:
+            indexed_attention = getattr(mx.fast, "indexed_attention", None)
+            if indexed_attention is not None:
+                # One dispatch: the kernel walks the picked row list in place.
+                idx = mx.where(valid, tok, -1)[:, 0].astype(mx.int32)
+                return indexed_attention(q, keys, values, idx, self.scale)
             # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
             # row (b * kv_heads + g) * T + t. Faster than take_along_axis for B > 1.
             T = keys.shape[2]
