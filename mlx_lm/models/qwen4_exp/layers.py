@@ -11,9 +11,9 @@ try:
 except ImportError:  # older mlx-lm layout: no kernels package
     sparse_attention = None
 from mlx_lm.models.base import scaled_dot_product_attention
-from mlx_lm.models.switch_layers import SwitchGLU
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 from mlx_lm.models.qwen4_exp.config import TextArgs
+from mlx_lm.models.switch_layers import SwitchGLU
 
 __all__ = [
     "Attention",

@@ -813,7 +813,6 @@ class TestModels(unittest.TestCase):
             args.n_layers,
         )
 
-
     def test_qwen4_exp(self):
         from mlx_lm.models import qwen4_exp
 

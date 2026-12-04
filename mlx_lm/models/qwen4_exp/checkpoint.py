@@ -117,9 +117,9 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         # The MTP head is kept: the draft head module binds it for
         # speculative decoding. Only the vision tower stays dropped.
         if k.startswith("model.mtp."):
-            k = "mtp." + k[len("model.mtp."):]
+            k = "mtp." + k[len("model.mtp.") :]
         elif k.startswith("model.language_model.mtp."):
-            k = "mtp." + k[len("model.language_model.mtp."):]
+            k = "mtp." + k[len("model.language_model.mtp.") :]
         if k.startswith(("model.visual.", "visual.", "vision_tower.")):
             continue
 
