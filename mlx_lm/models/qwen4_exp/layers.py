@@ -259,6 +259,16 @@ class QSAIndexer(nn.Module):
         self.block_rope = nn.RoPE(
             rotary_dim, base=args.rope_theta, scale=self.compress_ratio
         )
+        self._aranges = {}
+
+    def _arange(self, *span):
+        """arange with a small per-instance cache; decode reuses the same bounds."""
+        a = self._aranges.get(span)
+        if a is None:
+            if len(self._aranges) > 64:
+                self._aranges.clear()
+            a = self._aranges[span] = mx.arange(*span)
+        return a
 
     def _update_cache(
         self, raw_k: mx.array, cache: Any, pad: mx.array | None
@@ -332,10 +342,10 @@ class QSAIndexer(nn.Module):
 
         # Only blocks fully in the query's past; positions exclude the padding.
         if isinstance(offset, int):
-            n_complete = (offset + 1 + mx.arange(S)) // r
+            n_complete = (offset + 1 + self._arange(S)) // r
             all_visible = offset + 1 >= n_blocks * r
         else:
-            q_pos = offset.reshape(-1, 1) + mx.arange(S)
+            q_pos = offset.reshape(-1, 1) + self._arange(S)
             n_complete = mx.maximum(q_pos + 1, 0) // r
             all_visible = False
         n_complete = mx.broadcast_to(n_complete, (B, S))
@@ -343,6 +353,22 @@ class QSAIndexer(nn.Module):
         # Top k of the sum over heads of relu(q.k). Few queries (decode, speculative
         # verify) score all key blocks at once.
         k = min(self.block_topk, n_blocks)
+        indexer_scores = getattr(mx.fast, "indexer_scores", None)
+        indexer_expand = getattr(mx.fast, "indexer_expand", None)
+        if (
+            indexer_scores is not None
+            and indexer_expand is not None
+            and isinstance(offset, int)
+            and pad is None
+            and S <= 16
+        ):
+            # Three dispatches: fused masked scores, argpartition, fused expand.
+            scores = indexer_scores(
+                q, block_keys, offset, r, 1.0 / math.sqrt(self.head_dim)
+            )
+            top = mx.stop_gradient(mx.argpartition(-scores, k - 1, axis=-1)[..., :k])
+            tok, valid = indexer_expand(scores, top, offset, kv_len, r)
+            return tok, mx.stop_gradient(valid)
         step = n_blocks if S <= 16 else max(_TOPK_KEY_BLOCK, k)
         best = ids = None
         for s0 in range(0, n_blocks, step):
@@ -351,7 +377,7 @@ class QSAIndexer(nn.Module):
                 kb = mx.depends(kb, best)
             scores = q @ kb[:, None].astype(mx.float32).swapaxes(-1, -2)
             scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
-            cols = mx.arange(s0, s0 + kb.shape[1])
+            cols = self._arange(s0, s0 + kb.shape[1])
             if not all_visible:
                 scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
             cols = mx.broadcast_to(cols, scores.shape)
@@ -366,7 +392,7 @@ class QSAIndexer(nn.Module):
         # The picked blocks, then each query's own partial block (the reference's
         # `tail`): its positions up to the query.
         ids = mx.concatenate([ids, n_complete[..., None]], axis=-1)
-        tok = (ids[..., None] * r + mx.arange(r)).reshape(B, S, -1)
+        tok = (ids[..., None] * r + self._arange(r)).reshape(B, S, -1)
         if pad is not None:
             tok = tok + pad[:, None, None]
         picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
@@ -496,6 +522,11 @@ class Attention(nn.Module):
                 return out[None]
         B, H, S, _ = q.shape
         if S == 1:
+            indexed_attention = getattr(mx.fast, "indexed_attention", None)
+            if indexed_attention is not None:
+                # One dispatch: the kernel walks the picked row list in place.
+                idx = mx.where(valid, tok, -1)[:, 0].astype(mx.int32)
+                return indexed_attention(q, keys, values, idx, self.scale)
             # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
             # row (b * kv_heads + g) * T + t. Faster than take_along_axis for B > 1.
             T = keys.shape[2]
