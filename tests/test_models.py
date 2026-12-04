@@ -1021,6 +1021,7 @@ class TestModels(unittest.TestCase):
 
         self.assertEqual(out_f.dtype, out_r.dtype)
         self.assertTrue(mx.allclose(out_f, out_r))
+        self.assertTrue(mx.allclose(cache_f[0], cache_r[0]))
         self.assertTrue(mx.allclose(cache_f[1], cache_r[1]))
 
     def test_qwen3_moe(self):
