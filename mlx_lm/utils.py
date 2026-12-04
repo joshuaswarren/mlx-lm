@@ -57,6 +57,7 @@ MODEL_REMAPPING = {
     "xverse": "llama",
     "gemma4_unified": "gemma4",  # encoder-free multimodal variant; vision/audio weights stripped by sanitize()
     "deepseek_v41_text": "deepseek_v41",
+    "qwen4_moe": "qwen4_exp",
 }
 
 MODEL_ARCHITECTURE_REMAPPING = {
