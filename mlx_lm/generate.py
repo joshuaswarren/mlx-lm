@@ -662,20 +662,70 @@ def speculative_generate_step(
                 to_eval.append(inner._draft_buf[1])
             mx.eval(to_eval)
 
+    def _begin_spec_checkpoints(cache, n_steps):
+        if n_steps <= 1:
+            return
+        for c in cache:
+            if not c.is_trimmable() and hasattr(c, "cache"):
+                c._spec_history = [None] * len(c.cache)
+
+    def _clear_spec_checkpoints(cache):
+        for c in cache:
+            if getattr(c, "_spec_history", None) is not None:
+                c._spec_history = None
+
+    def _can_rewind_from_checkpoints(cache, n_steps):
+        if n_steps <= 1:
+            return False
+        for c in cache:
+            if c.is_trimmable():
+                continue
+            hist = getattr(c, "_spec_history", None)
+            if hist is None or not hasattr(c, "cache") or len(hist) != len(c.cache):
+                return False
+            for slot, val in enumerate(c.cache):
+                if val is not None and (
+                    hist[slot] is None or len(hist[slot]) != n_steps
+                ):
+                    return False
+        return True
+
     def _rewind_cache(num_draft, num_accept, saved, verify_tokens):
         if is_mtp:
             # Snapshots are single-use: the finally clause may re-enter
             # after the body's own rewind.
             if saved is None:
+                _clear_spec_checkpoints(model_cache)
                 return
+            can_fast = _can_rewind_from_checkpoints(model_cache, num_draft + 1)
             if num_accept < num_draft:
-                # trim_prompt_cache is all-or-nothing: untrimmable
-                # (recurrent state) caches block the whole list, so trim
-                # the trimmable KV caches one by one here.
-                for c in model_cache:
-                    if c.is_trimmable():
-                        c.trim(num_draft + 1)
-                _restore_state(model_cache, saved, num_accept, verify_tokens)
+                if can_fast:
+                    # O(1) rollback from per-token checkpoints recorded during
+                    # the T=K+1 verify pass — zero full-model replay forwards.
+                    reject = num_draft - num_accept
+                    for c in model_cache:
+                        if c.is_trimmable():
+                            c.trim(reject)
+                        else:
+                            for slot, hlist in enumerate(c._spec_history):
+                                if hlist is not None:
+                                    c[slot] = hlist[num_accept]
+                    if (
+                        pipeline_rank == 0
+                        and getattr(inner, "_draft_buf", None) is not None
+                    ):
+                        start, buf = inner._draft_buf
+                        kept = buf[:, :-reject]
+                        inner._draft_buf = (start, kept)
+                        inner._draft_tail = (kept[:, -1:], start + kept.shape[1] - 1)
+                else:
+                    # Fallback for untrimmable caches that do not record
+                    # per-token checkpoints: restore snapshot and replay.
+                    for c in model_cache:
+                        if c.is_trimmable():
+                            c.trim(num_draft + 1)
+                    _restore_state(model_cache, saved, num_accept, verify_tokens)
+            _clear_spec_checkpoints(model_cache)
         else:
             trim_prompt_cache(model_cache, num_draft - num_accept)
         trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
@@ -727,6 +777,8 @@ def speculative_generate_step(
                     ]
                 y = mx.concatenate([y, draft_tokens])
                 saved = _save_state(model_cache) if is_mtp else None
+                if is_mtp:
+                    _begin_spec_checkpoints(model_cache, num_draft + 1)
                 verify_tokens = y
                 if is_pp_mtp:
                     if pipeline_rank == 0:

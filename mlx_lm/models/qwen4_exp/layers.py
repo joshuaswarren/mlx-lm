@@ -175,8 +175,21 @@ class GatedDeltaNet(nn.Module):
             cache.advance(S)
             return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+        rec = (
+            getattr(cache, "_spec_history", None)
+            if (
+                cache is not None
+                and B == 1
+                and S > 1
+                and mask is None
+                and cache.lengths is None
+            )
+            else None
+        )
         if cache is not None:
             n_keep = self.conv_kernel_size - 1
+            if rec is not None:
+                rec[0] = [conv_input[:, t : t + n_keep] for t in range(1, S + 1)]
             cache[0] = _keep_last(conv_input, n=n_keep, lengths=cache.lengths)
         conv_out = nn.silu(self.conv1d(conv_input))
 
@@ -188,18 +201,40 @@ class GatedDeltaNet(nn.Module):
         q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
 
         state = cache[1] if cache is not None else None
-        out, state = gated_delta_update(
-            q,
-            k,
-            v,
-            a=a,
-            b=b,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            state=state,
-            mask=mask,
-            use_kernel=not self.training,
-        )
+        if rec is not None:
+            ys, states = [], []
+            st = state
+            for t in range(S):
+                yt, st = gated_delta_update(
+                    q[:, t : t + 1],
+                    k[:, t : t + 1],
+                    v[:, t : t + 1],
+                    a=a[:, t : t + 1],
+                    b=b[:, t : t + 1],
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    state=st,
+                    mask=None,
+                    use_kernel=not self.training,
+                )
+                ys.append(yt)
+                states.append(st)
+            out = mx.concatenate(ys, axis=1)
+            state = st
+            rec[1] = states
+        else:
+            out, state = gated_delta_update(
+                q,
+                k,
+                v,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                state=state,
+                mask=mask,
+                use_kernel=not self.training,
+            )
         if cache is not None:
             cache[1] = state
             cache.advance(S)
@@ -694,6 +729,16 @@ class NGramEmbedding(nn.Module):
             prev = mx.full((ids.shape[0], n - 1), eos, ids.dtype)
         history = mx.concatenate([prev, ids], axis=1)
         if cache is not None:
+            rec = (
+                getattr(cache, "_spec_history", None)
+                if (ids.shape[0] == 1 and ids.shape[1] > 1 and cache.lengths is None)
+                else None
+            )
+            if rec is not None:
+                rec[3] = [
+                    history[:, t : t + (n - 1)] ^ eos
+                    for t in range(1, ids.shape[1] + 1)
+                ]
             cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
 
         tokens = self._ngram_tokens(history.astype(mx.int64))
@@ -786,6 +831,13 @@ class PLELayer(nn.Module):
         )
         full = mx.concatenate([state, x], axis=1)
         if cache is not None:
+            rec = (
+                getattr(cache, "_spec_history", None)
+                if (x.shape[0] == 1 and x.shape[1] > 1 and cache.lengths is None)
+                else None
+            )
+            if rec is not None:
+                rec[2] = [full[:, t : t + n] for t in range(1, x.shape[1] + 1)]
             cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
         return nn.silu(self.conv1d(full))
 
