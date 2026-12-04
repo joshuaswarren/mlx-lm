@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+from functools import partial
 from typing import Any
 
 import mlx.core as mx
@@ -206,6 +207,35 @@ class GatedDeltaNet(nn.Module):
         return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
 
 
+def _norm_rope(norm, rope, x, offset):
+    """rope(rms_norm(x)) in one dispatch where the backend fuses them."""
+    if (
+        hasattr(mx.fast, "rope_rms_norm")
+        and not rope.traditional
+        and x.dtype == mx.bfloat16
+        and norm.weight.dtype == mx.bfloat16
+        and x.shape[-1] % 2 == 0
+        and x.shape[-1] <= 256
+    ):
+        return mx.fast.rope_rms_norm(
+            x,
+            rope.dims,
+            norm.weight,
+            norm.eps,
+            traditional=rope.traditional,
+            base=rope.base,
+            scale=rope.scale,
+            offset=offset,
+        )
+    return rope(norm(x), offset=offset)
+
+
+@partial(mx.compile, shapeless=True)
+def _hc_combine(normed, up, inject_in, hc):
+    mixed = (mx.sigmoid(up) * normed).mean(axis=-2)
+    return mixed, 2 * mx.sigmoid(inject_in / hc)
+
+
 class QSAIndexer(nn.Module):
     """Select, per query, a budget of compressed key blocks."""
 
@@ -254,7 +284,7 @@ class QSAIndexer(nn.Module):
         pooled = windows.astype(mx.float32).mean(axis=2).astype(keys.dtype)
         # Row t gets RoPE at t - pad - (r - 1): the first token of a block ending at t.
         offset = start if pad is None else start - pad
-        block_keys = self.rope(self.k_layernorm(pooled), offset=offset)
+        block_keys = _norm_rope(self.k_layernorm, self.rope, pooled, offset)
         cache.values[..., n - S : n, :] = block_keys[:, None]
         return keys
 
@@ -287,7 +317,7 @@ class QSAIndexer(nn.Module):
         if cache is None:
             blocks = raw_k[:, : n_blocks * r].reshape(B, n_blocks, r, self.head_dim)
             block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
-            block_keys = self.block_rope(self.k_layernorm(block_keys))
+            block_keys = _norm_rope(self.k_layernorm, self.block_rope, block_keys, 0)
         elif pad is None:
             block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
         else:
@@ -296,8 +326,9 @@ class QSAIndexer(nn.Module):
             ends = mx.minimum(ends, kv_len - 1)[..., None]
             block_keys = mx.take_along_axis(cache.values[:, 0], ends, axis=1)
 
-        q = self.q_layernorm(q).transpose(0, 2, 1, 3)
-        q = self.rope(q, offset=offset).astype(mx.float32)
+        q = _norm_rope(
+            self.q_layernorm, self.rope, q.transpose(0, 2, 1, 3), offset
+        ).astype(mx.float32)
 
         # Only blocks fully in the query's past; positions exclude the padding.
         if isinstance(offset, int):
@@ -393,13 +424,14 @@ class Attention(nn.Module):
 
         q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
-        q = self.q_norm(q).transpose(0, 2, 1, 3)
-        k = self.k_norm(self.k_proj(x).reshape(B, S, self.n_kv_heads, -1)).transpose(
-            0, 2, 1, 3
-        )
         v = self.v_proj(x).reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-
-        q, k = self.rope(q, offset=offset), self.rope(k, offset=offset)
+        q = _norm_rope(self.q_norm, self.rope, q.transpose(0, 2, 1, 3), offset)
+        k = _norm_rope(
+            self.k_norm,
+            self.rope,
+            self.k_proj(x).reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3),
+            offset,
+        )
 
         if kv_cache is not None:
             k, v = kv_cache.update_and_fetch(k, v)
@@ -744,19 +776,28 @@ class GatedResidual(nn.Module):
     def __call__(self, hyper: mx.array) -> mx.array | tuple[mx.array, mx.array]:
         normed = self.hc_norm(hyper)
         down = self.input_mix_weight_down(normed)
-        w = nn.silu(down[..., : self.lowrank] / self.hc)
-        w = mx.sigmoid(self.input_mix_weight_up(w))
-        w = w.reshape(*w.shape[:-1], self.hc, self.d)
-        mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
+        up = self.input_mix_weight_up(nn.silu(down[..., : self.lowrank] / self.hc))
+        hs = hyper.shape[:-1]
+        mixed, inject = _hc_combine(
+            normed.reshape(*hs, self.hc, self.d),
+            up.reshape(*hs, self.hc, self.d),
+            down[..., self.lowrank :],
+            self.hc,
+        )
         if not self.use_combine:
             return mixed
-        inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
         return mixed, inject
+
+
+@partial(mx.compile, shapeless=True)
+def _inject4(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
+    return hyper + x[..., None, :] * inject[..., None]
 
 
 def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
     """Add `x` to every hyper-connection stream, scaled per stream."""
-    return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+    h4 = _inject4(hyper.reshape(*hyper.shape[:-1], inject.shape[-1], -1), x, inject)
+    return h4.reshape(hyper.shape)
 
 
 class DecoderLayer(nn.Module):
