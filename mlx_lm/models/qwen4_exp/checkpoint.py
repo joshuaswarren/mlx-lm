@@ -98,9 +98,7 @@ def _np_split_rows(shards, sizes):
     for size in sizes:
         end = start + size
         if size <= 0:
-            tables.append(
-                np.empty((0,) + shards[0].shape[1:], dtype=shards[0].dtype)
-            )
+            tables.append(np.empty((0,) + shards[0].shape[1:], dtype=shards[0].dtype))
             start = end
             continue
         first, last = start // rows, (end - 1) // rows
@@ -248,12 +246,8 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         if emb._host_tables:
             emb.ngram_embedding.clear()
         if "scales" in emb._host_tables[0]:
-            emb._host_gs = (
-                emb.head_dim // emb._host_tables[0]["_cols"]["scales"]
-            )
-            emb._host_bits = (
-                emb._host_tables[0]["_cols"]["weight"] * 32 // emb.head_dim
-            )
+            emb._host_gs = emb.head_dim // emb._host_tables[0]["_cols"]["scales"]
+            emb._host_bits = emb._host_tables[0]["_cols"]["weight"] * 32 // emb.head_dim
 
     return out
 
