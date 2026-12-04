@@ -41,7 +41,7 @@ class MtpModule(nn.Module):
         self.fc_hidden = nn.Linear(d, d, bias=False)
         self.layers = [DecoderLayer(args, layer_idx=attn_idx)]
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
-        self.embed_tokens = None  # bound to the trunk embedding by Model
+        self._embed_tokens = None  # bound to the trunk embedding by Model
 
     def __call__(
         self,
@@ -51,7 +51,7 @@ class MtpModule(nn.Module):
     ) -> tuple[mx.array, mx.array]:
         B, L = ids.shape
         d = hidden.shape[-1] // self.hc
-        emb = self.fc_embedding(self.pre_fc_norm_embedding(self.embed_tokens(ids)))
+        emb = self.fc_embedding(self.pre_fc_norm_embedding(self._embed_tokens(ids)))
         h = self.pre_fc_norm_hidden(hidden).reshape(B, L, self.hc, d)
         h = self.fc_hidden(h)
         # Unit-weight combine of the embedding branch into every stream.
@@ -62,6 +62,9 @@ class MtpModule(nn.Module):
 
 
 class Qwen4ExpModel(PipelineMixin, nn.Module):
+    # Class default: an instance Dtype attribute cannot be deepcopied.
+    _act_dtype = mx.bfloat16
+
     def __init__(self, args: TextArgs):
         super().__init__()
         self.hc = args.hc_count
@@ -74,7 +77,6 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
         self.first_attention: int | None = args.layer_types.index("full_attention")
         self.first_linear: int | None = args.layer_types.index("linear_attention")
-        self._act_dtype = mx.bfloat16
 
     def pipeline(self, group, split=None):
         emb = self.embed_tokens
@@ -187,7 +189,7 @@ class Model(nn.Module):
         self.model = Qwen4ExpModel(args.text)
         if args.text.mtp_num_hidden_layers > 0:
             self.mtp = MtpModule(args.text)
-            self.mtp.embed_tokens = self.model.embed_tokens
+            self.mtp._embed_tokens = self.model.embed_tokens
         if not args.text.tie_word_embeddings:
             self.lm_head = nn.Linear(
                 args.text.hidden_size, args.text.vocab_size, bias=False
