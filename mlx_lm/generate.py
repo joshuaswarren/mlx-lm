@@ -604,12 +604,20 @@ def speculative_generate_step(
         # The MTP draft consumes the trunk's hidden streams shifted by one
         # token: draft position i pairs token t_{i+1} with trunk hidden h_i
         # (matching training RoPE alignment with no dummy position-0 token).
-        first_chunk = True
+        # Only skip token 0 when starting from an empty draft cache so resumed
+        # prompt_cache prefixes keep their existing 1-token offset intact.
+        skip_first = True
+        if pipeline_rank == 0 and draft_cache:
+            c0 = draft_cache[0]
+            doff = (
+                c0[0].offset if hasattr(c0, "__getitem__") else getattr(c0, "offset", 0)
+            )
+            skip_first = doff == 0
         while y.size > 1:
             n_to_process = min(prefill_step_size, y.size - 1)
             model(y[:n_to_process][None], cache=model_cache)
             if pipeline_rank == 0:
-                draft_in = y[1:n_to_process] if first_chunk else y[:n_to_process]
+                draft_in = y[1:n_to_process] if skip_first else y[:n_to_process]
                 if draft_in.size > 0:
                     draft_model(draft_in[None], cache=draft_cache)
             quantize_cache_fn(model_cache)
@@ -617,7 +625,7 @@ def speculative_generate_step(
                 quantize_cache_fn(draft_cache)
             mx.eval([c.state for c in model_cache] + [c.state for c in draft_cache])
             y = y[n_to_process:]
-            first_chunk = False
+            skip_first = False
             mx.clear_cache()
         return y
 
