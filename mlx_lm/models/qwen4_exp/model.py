@@ -331,7 +331,13 @@ class MtpDraftModel(nn.Module):
                 raise ValueError(f"MTP draft: no hidden stream for position {p}")
         return parts[0] if len(parts) == 1 else mx.concatenate(parts, 1)
 
-    def __call__(self, inputs: mx.array, cache: list[Any] | None = None) -> mx.array:
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: list[Any] | None = None,
+        *,
+        last_only: bool = False,
+    ) -> mx.array:
         if self.model.model.pipeline_rank != 0:
             raise RuntimeError("MtpDraftModel only runs on pipeline rank 0")
         mtp = self.model.mtp
@@ -344,6 +350,8 @@ class MtpDraftModel(nn.Module):
         out, multi = mtp(inputs, hidden, c, embed_tokens=self.model.model.embed_tokens)
         self._own = multi[:, -1:]
         self._own_pos = doff + inputs.shape[1]
+        if last_only and out.shape[1] > 1:
+            out = out[:, -1:]
         if self.model.args.text.tie_word_embeddings:
             return self.model.model.embed_tokens.as_linear(out)
         return self.model.lm_head(out)
