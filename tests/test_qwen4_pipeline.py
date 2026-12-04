@@ -291,6 +291,14 @@ class TestQwen4Pipeline(unittest.TestCase):
             self.assertEqual(r1_seq, spec_ref)
             self.assertGreater(counts["send"], 0)
             self.assertEqual(counts["send"], counts["recv"])
+            # Zero-replay invariant: each verify step emits one target/bonus
+            # token (unless max_tokens ends on a draft token), so total
+            # pipeline sends equal prefill chunks + verify steps (no replays).
+            prefill_chunks = (len(prompt) - 1 + step_sz - 1) // step_sz
+            verify_steps = sum(1 for _, fd in r0_seq if not fd) + (
+                1 if r0_seq and r0_seq[-1][1] else 0
+            )
+            self.assertEqual(counts["send"], prefill_chunks + verify_steps)
 
         # Early generator close (as on EOS mid-speculation) must unwind both
         # ranks through finally:_rewind_cache in lockstep without hanging.
@@ -435,6 +443,87 @@ class TestQwen4Pipeline(unittest.TestCase):
         self.assertIsNone(r0.mtp_draft)
         self.assertIsNone(r1.mtp_draft)
         self.assertEqual(len(r0.make_cache()), 1)
+
+    def test_zero_replay_rewind_and_prompt_cache_reuse(self):
+        # Single-rank Qwen4ExpModel with MTP (nd=3) exercising O(1) per-token
+        # GDN+PLE checkpoint rewind across rejections AND resuming a second turn
+        # on the rewound prompt_cache must match plain generate_step exactly
+        # with zero _restore_state replays and zero leaked _spec_history.
+        mx.random.seed(3)
+        args = _tiny_args(4, mtp_layers=1)
+        m = Model(args)
+        mx.eval(m.parameters())
+
+        turn1 = mx.array([2, 5, 7, 11, 13, 17], dtype=mx.uint32)
+        turn2_suffix = mx.array([19, 23, 29], dtype=mx.uint32)
+
+        cache = m.make_cache()
+        calls = 0
+        orig_call = Model.__call__
+
+        def counting_call(self_m, *a, **kw):
+            nonlocal calls
+            calls += 1
+            return orig_call(self_m, *a, **kw)
+
+        with mock.patch.object(Model, "__call__", counting_call):
+            out1 = [
+                (int(t), bool(fd))
+                for t, _, fd in speculative_generate_step(
+                    turn1,
+                    m,
+                    m.mtp_draft,
+                    stream=mx.cpu,
+                    num_draft_tokens=3,
+                    max_tokens=8,
+                    sampler=greedy_sampler,
+                    prompt_cache=cache,
+                )
+            ]
+        # Zero replays: 1 prefill + verify_steps (never 2x on rejections).
+        verify_steps = sum(1 for _, fd in out1 if not fd) + (1 if out1[-1][1] else 0)
+        self.assertEqual(calls, 1 + verify_steps)
+        # No leaked transient checkpoints after rewind/finally.
+        for c in cache:
+            self.assertIsNone(getattr(c, "_spec_history", None))
+
+        # Verify turn1 matches plain unsplit decode exactly.
+        plain1 = [
+            int(t)
+            for t, _ in generate_step(
+                turn1, m, stream=mx.cpu, max_tokens=8, sampler=greedy_sampler
+            )
+        ]
+        self.assertEqual([t for t, _ in out1], plain1)
+
+        # Resume turn 2 on the rewound prompt_cache: first token of turn 2 is
+        # the last generated token from turn 1 (unprocessed in cache) + suffix.
+        cont_prompt = mx.concatenate(
+            [mx.array([plain1[-1]], dtype=mx.uint32), turn2_suffix]
+        )
+        out2 = [
+            int(t)
+            for t, _, _ in speculative_generate_step(
+                cont_prompt,
+                m,
+                m.mtp_draft,
+                stream=mx.cpu,
+                num_draft_tokens=3,
+                max_tokens=6,
+                sampler=greedy_sampler,
+                prompt_cache=cache,
+            )
+        ]
+        full_prompt = mx.concatenate(
+            [turn1, mx.array(plain1, dtype=mx.uint32), turn2_suffix]
+        )
+        plain2 = [
+            int(t)
+            for t, _ in generate_step(
+                full_prompt, m, stream=mx.cpu, max_tokens=6, sampler=greedy_sampler
+            )
+        ]
+        self.assertEqual(out2, plain2)
 
 
 if __name__ == "__main__":
