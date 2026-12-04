@@ -3,6 +3,7 @@
 import re
 
 import mlx.core as mx
+import numpy as np
 
 __all__ = [
     "sanitize",
@@ -91,6 +92,25 @@ def _split_rows(shards: list[mx.array], sizes: list[int]) -> list[mx.array]:
     return tables
 
 
+def _np_split_rows(shards, sizes):
+    rows = shards[0].shape[0]
+    tables, start = [], 0
+    for size in sizes:
+        end = start + size
+        if size <= 0:
+            tables.append(np.empty((0,) + shards[0].shape[1:], dtype=shards[0].dtype))
+            start = end
+            continue
+        first, last = start // rows, (end - 1) // rows
+        pieces = [
+            s[max(start - i * rows, 0) : min(end - i * rows, rows)]
+            for i, s in enumerate(shards[first : last + 1], first)
+        ]
+        tables.append(np.concatenate(pieces))
+        start = end
+    return tables
+
+
 def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
     # HF and mlx-vlm (flat layout, `shards.{i}` n-gram names) store these norms
     # as `w` for a `1 + w` scale; other checkpoints already hold `1 + w`.
@@ -113,6 +133,16 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
                 v = mx.from_fp8(v, dtype=scale.dtype)
             if mx.issubdtype(v.dtype, mx.floating):
                 weights[q] = v * scale
+
+    # The PLE n-gram tables (~13 GB) cannot live in the Vulkan heap on
+    # 32-64 GB hosts: download them to host RAM and drop the mx copies,
+    # after `weight_scale` has folded into the shard values. bf16 is
+    # parked as uint16 bits (a bitcast needs no GPU op).
+    ple_raw = {}
+    for k in [k for k in weights if ".ple.ple_embedding.ngram_embedding.shards." in k]:
+        v = weights.pop(k)
+        ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype, v.shape[-1])
+        del v
 
     out, experts = {}, {}
     for k, v in weights.items():
@@ -187,4 +217,59 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
                 for h, table in enumerate(_split_rows(shards, sizes)):
                     out[f"{p}{h}.{name}"] = table
 
+    # Reassemble per-head PLE host tables from the parked shard arrays.
+    ple_tabs = {}
+    for k, meta in ple_raw.items():
+        kk = k
+        if kk.startswith("model.language_model."):
+            kk = "model." + kk[len("model.language_model.") :]
+        elif kk.startswith("language_model."):
+            kk = kk[len("language_model.") :]
+        if kk.startswith("model.mtp."):
+            kk = "mtp." + kk[len("model.mtp.") :]
+        base, name = kk.rsplit(".", 1)
+        emb_base, si = base.rsplit(".", 1)
+        assert emb_base.endswith("ngram_embedding.shards"), emb_base
+        ple_tabs.setdefault(emb_base, {}).setdefault(name, {})[int(si)] = meta
+    for emb_base, by_name in ple_tabs.items():
+        lay = int(emb_base.split(".layers.")[1].split(".")[0])
+        emb = model.model.layers[lay].ple.ple_embedding
+        for name, shard_map in by_name.items():
+            i0 = sorted(shard_map)[0]
+            shards = [shard_map[i][0] for i in sorted(shard_map)]
+            cols = shard_map[i0][2]
+            for h, tbl in enumerate(_np_split_rows(shards, emb.head_vocab_sizes)):
+                t = emb._host_tables.setdefault(h, {})
+                t[name] = tbl
+                t.setdefault("_dtypes", {})[name] = shard_map[i0][1]
+                t.setdefault("_cols", {})[name] = cols
+        if emb._host_tables:
+            emb.ngram_embedding.clear()
+        if "scales" in emb._host_tables[0]:
+            emb._host_gs = emb.head_dim // emb._host_tables[0]["_cols"]["scales"]
+            emb._host_bits = emb._host_tables[0]["_cols"]["weight"] * 32 // emb.head_dim
+
+    return out
+
+
+def ple_host_weights(model) -> dict:
+    """Re-materialize host-parked PLE tables for save/extract paths.
+
+    sanitize() parks the PLE shards in host RAM, so model.parameters()
+    does not contain them; callers that serialize weights must merge the
+    dict returned here (keys match the per-head module layout).
+    """
+    out = {}
+    for lay, layer in enumerate(model.model.layers):
+        ple = getattr(layer, "ple", None)
+        emb = getattr(ple, "ple_embedding", None)
+        if emb is None or not getattr(emb, "_host_tables", None):
+            continue
+        base = f"model.layers.{lay}.ple.ple_embedding.ngram_embedding"
+        for h, t in emb._host_tables.items():
+            for name in ("weight", "scales", "biases"):
+                if name in t:
+                    out[f"{base}.{h}.{name}"] = mx.array(t[name]).view(
+                        t["_dtypes"][name]
+                    )
     return out
