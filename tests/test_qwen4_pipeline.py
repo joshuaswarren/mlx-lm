@@ -531,6 +531,7 @@ class TestQwen4Pipeline(unittest.TestCase):
         # outputs and per-token conv/recurrent checkpoints match sequential S==1
         # decode bit-for-bit.
         import mlx.nn as nn
+
         from mlx_lm.models.cache import ArraysCache
         from mlx_lm.models.qwen4_exp.layers import (
             GatedDeltaNet,

@@ -814,8 +814,7 @@ def speculative_generate_step(
                         can_split_head = inner is not model and (
                             (tied and getattr(inner, "embed_tokens", None) is not None)
                             or (
-                                not tied
-                                and getattr(model, "lm_head", None) is not None
+                                not tied and getattr(model, "lm_head", None) is not None
                             )
                         )
                         if can_split_head:
