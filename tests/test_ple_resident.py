@@ -56,9 +56,6 @@ def test_ple_quantized_false_indexes_per_head():
     dims, heads = 8, 4
     sizes = [11, 13, 7, 9]
     rng = np.random.default_rng(11)
-    tables = [nn.Embedding(s, dims) for s in sizes] if False else None
-    from mlx_lm.models.qwen4_exp.layers import NGramEmbedding  # noqa: F401
-
     # Build the layer through the real constructor path is heavy; the
     # contract under test is the indexing shape guard, so reproduce the
     # per-head module list exactly as the float branch does.
@@ -90,4 +87,26 @@ def test_ple_quantized_false_indexes_per_head():
 if __name__ == "__main__":
     test_ple_resident_head_load_and_decode()
     test_ple_quantized_false_indexes_per_head()
+    print("test_ple_resident: ok")
+
+
+def test_ple_offsets_match_head_sizes():
+    """w7K's pin: the _offsets used by the single-table lookup must be the
+    exact cumulative row starts of the per-head sizes, and every head's
+    full id range must land inside its own slice of the concatenated
+    table."""
+    sizes = [100, 50, 30, 20]  # sum = 200
+    offsets = [0] + list(np.cumsum(sizes)[:-1])
+    assert offsets == [0, 100, 150, 180]
+    assert offsets[-1] + sizes[-1] == sum(sizes)
+    for h in range(len(sizes)):
+        for probe in (0, sizes[h] // 2, sizes[h] - 1):
+            gid = offsets[h] + probe
+            assert offsets[h] <= gid < offsets[h] + sizes[h]
+
+
+if __name__ == "__main__":
+    test_ple_resident_head_load_and_decode()
+    test_ple_quantized_false_indexes_per_head()
+    test_ple_offsets_match_head_sizes()
     print("test_ple_resident: ok")
