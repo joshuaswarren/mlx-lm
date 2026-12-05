@@ -174,22 +174,6 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         except Exception:
             heap = 0
         park = heap <= 0 or (weights_bytes + ple_bytes) > int(heap * 0.8)
-        if not park:
-            # Vulkan gathers bind one storage buffer per table; a single
-            # assembled table above the per-binding range cannot be kept
-            # resident. 2 GiB is conservative across current drivers.
-            cap = 2 * 1024**3
-            biggest = 0
-            for k in ple_keys:
-                base, si, name = k.rsplit(".", 2)
-                if name != "weight":
-                    continue
-                shp = weights[k].shape
-                row_bytes = int(np.prod(shp[1:])) * weights[k].dtype.size
-                lay = int(base.split(".layers.")[1].split(".")[0])
-                sizes = model.model.layers[lay].ple.ple_embedding.head_vocab_sizes
-                biggest = max(biggest, max(int(n) for n in sizes) * row_bytes)
-            park = biggest > cap
     else:
         park = False
     if os.environ.get("MLX_OMARCHY_PLE_PARK"):
@@ -207,50 +191,41 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype, v.shape[-1])
             del v
     else:
-        # The per-head modules bind as `ngram_embedding.{h}.{name}`; the
-        # checkpoint splits each table into row-chunks spelled
-        # `ngram_embedding.shards.{i}.{name}` - concatenate and re-split
-        # by the per-head row counts, as the park path does for host RAM.
-        # The assembly runs in numpy: an on-device concatenate of the full
-        # table binds more than the per-storage-buffer range allows.
+        # One concatenated table per layer: the checkpoint splits each
+        # table into row-chunks spelled `ngram_embedding.shards.{i}.{name}`;
+        # concatenate them in numpy (an on-device concatenate of the full
+        # table would spike VRAM) and assign as `ngram_embedding.{name}` -
+        # the single _QuantizedHead indexes the whole table with
+        # per-head-offset row ids.
         groups = {}
         for k in ple_keys:
             base, si, name = k.rsplit(".", 2)
             groups.setdefault((base, name), {})[int(si)] = k
         for (base, name), by_i in sorted(groups.items()):
-            lay = int(base.split(".layers.")[1].split(".")[0])
-            emb = model.model.layers[lay].ple.ple_embedding
             ks = [by_i[i] for i in sorted(by_i)]
             dt = weights[ks[0]].dtype
-            # Assemble and upload ONE head at a time: a whole-table numpy
-            # concatenate peaks ~13 GB of host RAM and OOM-kills on hosts
-            # where the desktop already holds most of it. The head's rows
-            # span the shard row-chunks, so slice only the shards each
-            # head needs (~500 MB peak) and eval the upload before
-            # dropping the numpy piece.
-            rows_per_shard = weights[ks[0]].shape[0]
-            mod_base = base[: -len(".shards")]
-            start = 0
-            for h, n in enumerate(emb.head_vocab_sizes):
-                n = int(n)
-                if n > 0:
-                    end = start + n
-                    first, last = start // rows_per_shard, (end - 1) // rows_per_shard
-                    pieces = []
-                    for i in range(first, last + 1):
-                        lo = max(start - i * rows_per_shard, 0)
-                        hi = min(end - i * rows_per_shard, rows_per_shard)
-                        pieces.append(np.asarray(weights[ks[i]].view(mx.uint8))[lo:hi])
-                    piece = np.concatenate(pieces, axis=0)
-                    key = f"{mod_base}.{h}.{name}"
-                    weights[key] = mx.array(piece).view(dt)
-                    mx.eval(weights[key])
-                    print(f"[ple-assembly] {key} rows={n}", flush=True)
-                    del piece, pieces
-                start += n
+            full = np.concatenate(
+                [np.asarray(weights[k].view(mx.uint8)) for k in ks], axis=0
+            )
+            # The shards are row-chunks with tail padding past the sum of
+            # the head sizes; the park path's split drops it, so do the same.
+            total = sum(
+                int(n)
+                for n in model.model.layers[
+                    int(base.split(".layers.")[1].split(".")[0])
+                ].ple.ple_embedding.head_vocab_sizes
+            )
+            full = full[:total]
             for k in ks:
                 del weights[k]
-
+            mod_base = base[: -len(".shards")]
+            # the single _QuantizedHead binds as ngram_embedding.0
+            weights[f"{mod_base}.0.{name}"] = mx.array(full).view(dt)
+            print(
+                f"[ple-assembly] {mod_base}.0.{name} rows={full.shape[0]}",
+                flush=True,
+            )
+            del full
     out, experts = {}, {}
     for k, v in weights.items():
         # The MTP head is kept: the draft head module binds it for
