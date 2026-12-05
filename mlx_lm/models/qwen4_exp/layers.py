@@ -735,14 +735,25 @@ class NGramEmbedding(nn.Module):
             total += s
         self.head_vocab_sizes = sizes
         self.head_dim = head_dim
-        # Host-RAM tables filled by checkpoint.sanitize: ~13 GB of n-gram
-        # weights never enter the Vulkan heap; only the looked-up rows do.
+        # Host-RAM tables filled by checkpoint.sanitize when the device heap
+        # cannot hold them (~13 GB on constrained parts): only the looked-up
+        # rows enter the Vulkan heap, at the cost of a host round trip per
+        # lookup (~44 ms GPU-idle per stall, measured on the 35B census).
+        # When the heap admits the tables they stay resident as quantized
+        # embeddings and the host path never runs.
         self._host_tables = {}
         self._host_gs = None
         self._host_bits = None
-        # Kept for checkpoint layouts that are not host-offloaded;
-        # checkpoint.sanitize clears the list when it parks the tables.
-        self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
+        if getattr(args, "ple_quantized", False):
+            # oQ4e-class checkpoints: keep the quantized tables on the
+            # device. The checkpoint's folded shard scales/biases load
+            # directly into the quantized layers.
+            self.ngram_embedding = [
+                nn.QuantizedEmbedding(s, head_dim, group_size=16, bits=8, biases=True)
+                for s in sizes
+            ]
+        else:
+            self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
 
         mults = _ngram_multipliers(
             vocab_size=args.vocab_size,
