@@ -571,6 +571,7 @@ class Model(nn.Module):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.config = config
+        self.model_type = config.model_type
         if not self.config.layer_types:
             self.config.layer_types = ["full_attention"] * self.config.num_hidden_layers
         concat_dim = len(config.target_layer_ids) * config.hidden_size
