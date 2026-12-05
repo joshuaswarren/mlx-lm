@@ -92,7 +92,7 @@ class ModelArgs(BaseModelArgs):
         self.text = TextArgs.from_dict(self.text_config)
         # The PLE n-gram tables stay resident as quantized embeddings only
         # for checkpoints that store per-tensor overrides over the PLE
-        # shards (oQ4e-class: group-16 8-bit affine with bf16 scales and
+        # shards (oQ4e-class: group-32 4-bit affine with bf16 scales and
         # biases - what the host path's _host_bits/_host_gs math derives
         # from the tensor shapes, and what the layers assemble). Any other
         # quant_method (fp8 and friends) leaves plain float embeddings; the
