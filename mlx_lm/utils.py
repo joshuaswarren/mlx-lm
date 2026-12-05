@@ -596,6 +596,16 @@ def load_model(
     model.eval()
     model.load_weights(list(weights.items()), strict=strict)
 
+    # A recurrent-depth loop adapter drops into the model directory without
+    # touching the trunk weights or config.
+    if (model_path / "loop_adapter_mlx.safetensors").exists():
+        if not hasattr(model, "load_loop_adapter"):
+            raise ValueError(
+                f"{model_path} carries loop_adapter_mlx.safetensors but "
+                f"{type(model).__name__} does not support loop adapters"
+            )
+        model.load_loop_adapter(model_path)
+
     if not lazy:
         mx.eval(model.parameters())
 

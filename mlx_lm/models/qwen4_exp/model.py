@@ -12,6 +12,7 @@ from mlx_lm.models.pipeline import PipelineMixin
 from mlx_lm.models.qwen4_exp import checkpoint
 from mlx_lm.models.qwen4_exp.config import ModelArgs, TextArgs
 from mlx_lm.models.qwen4_exp.layers import DecoderLayer, GatedResidual, RMSNorm
+from mlx_lm.models.qwen4_exp.loop import LoopAdapter
 
 __all__ = [
     "Model",
@@ -80,6 +81,22 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         self.first_attention: int | None = args.layer_types.index("full_attention")
         self.first_linear: int | None = args.layer_types.index("linear_attention")
         self._rank0_has_attention: bool = self.first_attention is not None
+        self.loop: LoopAdapter | None = None
+
+    def attach_loop(self, path) -> None:
+        loop = LoopAdapter.from_dir(path)
+        if loop.hc_count != self.hc or loop.hidden_size != self.hidden_size:
+            raise ValueError(
+                f"loop adapter is hc={loop.hc_count}x{loop.hidden_size}, model is "
+                f"{self.hc}x{self.hidden_size}"
+            )
+        n = len(self.layers)
+        if not (0 < loop.core_start < loop.core_end <= n):
+            raise ValueError(
+                f"loop core [{loop.core_start}, {loop.core_end}) outside "
+                f"{n} layers"
+            )
+        self.loop = loop
 
     def pipeline(self, group, split=None):
         emb = self.embed_tokens
@@ -114,6 +131,10 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
+        if self.loop is not None:
+            if self.pipeline_size != 1:
+                raise ValueError("looped qwen4_exp does not support pipelining")
+            return self._looped_call(ids, cache, input_embeddings)
         held = self.pipeline_layers
         if cache is None:
             cache = [None] * len(held)
@@ -192,6 +213,91 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
 
         return self.hyper_connection_mixer(h)
 
+    @staticmethod
+    def _group_masks(h, layers, caches):
+        attn_cache = next(
+            (c for l, c in zip(layers, caches) if l.layer_type == "full_attention"),
+            None,
+        )
+        lin_cache = next(
+            (c for l, c in zip(layers, caches) if l.layer_type == "linear_attention"),
+            None,
+        )
+        mask = (
+            create_attention_mask(h, cache=attn_cache[0])
+            if attn_cache is not None
+            else None
+        )
+        conv_mask = (
+            create_ssm_mask(h, cache=lin_cache) if lin_cache is not None else None
+        )
+        return mask, conv_mask
+
+    def _run_layers(self, h, layers, caches, ids):
+        mask, conv_mask = self._group_masks(h, layers, caches)
+        for layer, c in zip(layers, caches, strict=True):
+            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+        return h
+
+    def _looped_call(self, ids, cache, input_embeddings):
+        loop = self.loop
+        cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
+        n_core = ce - cs
+        held = self.layers
+        prelude, core, coda = held[:cs], held[cs:ce], held[ce:]
+        n_cache = cs + T * n_core + len(coda)
+        if cache is None:
+            cache = [None] * n_cache
+        else:
+            if len(cache) < n_cache:
+                raise ValueError(
+                    f"loop cache has {len(cache)} slots, expected {n_cache} "
+                    f"(prelude {cs} + {T} x core {n_core} + coda {len(coda)})"
+                )
+            # A combined cache may carry MTP draft entries at the tail.
+            cache = cache[:n_cache]
+        core_caches = [
+            cache[cs + p * n_core : cs + (p + 1) * n_core] for p in range(T)
+        ]
+        coda_cache = cache[cs + T * n_core :]
+
+        # Read the call-start offset from any attention cache; every pass
+        # advances its own cache by the same token count.
+        coda_attn = next(
+            (c for l, c in zip(coda, coda_cache) if l.layer_type == "full_attention"),
+            None,
+        )
+        pos0 = coda_attn[0].offset if coda_attn is not None else 0
+
+        h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
+        h = mx.tile(h, (1, 1, self.hc))
+        h = self._run_layers(h, prelude, cache[:cs], ids)
+        anchor = h
+
+        m_prev = self._run_layers(anchor, core, core_caches[0], ids)
+        s0 = m_prev
+        for p in range(1, T):
+            out = loop.workspace_entry(p, anchor, m_prev)
+            mask, conv_mask = self._group_masks(out, core, core_caches[p])
+            for i, (layer, c) in enumerate(zip(core, core_caches[p])):
+                out = loop.mixer(p, cs + i, out, m_prev)
+                out = layer(out, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+            m_prev = out
+
+        ref = s0 if loop.loop_cd_ref == "first" else m_prev
+        h = loop.apply_loop_cd(m_prev, ref)
+        h = self._run_layers(h, coda, coda_cache, ids)
+
+        # Same pre-final-mixer capture as the single-pass path.
+        if isinstance(pos0, int):
+            tail, tail_pos = getattr(self, "_draft_tail", (None, None))
+            start = pos0 - 1 if tail is not None and tail_pos == pos0 - 1 else pos0
+            buf = mx.concatenate([tail, h], 1) if start != pos0 else h
+            self._draft_buf = (start, buf)
+            self._draft_tail = (h[:, -1:], pos0 + h.shape[1] - 1)
+
+        return self.hyper_connection_mixer(h)
+
 
 class Model(nn.Module):
     def __init__(self, args: ModelArgs):
@@ -229,9 +335,20 @@ class Model(nn.Module):
 
         return predicate
 
+    def load_loop_adapter(self, path) -> None:
+        self.model.attach_loop(path)
+
     @property
     def layers(self) -> list[DecoderLayer]:
-        return self.model.pipeline_layers
+        held = self.model.pipeline_layers
+        loop = self.model.loop
+        if loop is None:
+            return held
+        # Each extra core pass gets its own cache slot, so the layer list
+        # repeats the core span once per pass. Callers that slice caches at
+        # len(model.layers) then line up, with MTP caches still at the tail.
+        cs, ce = loop.core_start, loop.core_end
+        return held[:cs] + held[cs:ce] * loop.num_passes + held[ce:]
 
     def make_cache(self) -> list[Any]:
         caches = []
