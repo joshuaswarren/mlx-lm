@@ -836,5 +836,60 @@ class TestPromptCache(unittest.TestCase):
         self.assertTrue(mx.array_equal(mask, expected))
 
 
+class TestBufferedRotatingKVCache(unittest.TestCase):
+    def test_rollback_under_repeated_shrinks(self):
+        from mlx_lm.models.dflash2 import BufferedRotatingKVCache
+
+        # Speculative rounds append a draft block and trim its rejected
+        # tail; the buffer slack must keep the window in temporal order
+        # across enough rounds to force window drops (buffer_size=64).
+        cache = BufferedRotatingKVCache(max_size=16, keep=0, buffer_size=64)
+
+        ref = []
+        pos = 0
+        for round_i in range(60):
+            bs = 3 + round_i % 3
+            k = mx.arange(pos, pos + bs, dtype=mx.int32).reshape(1, 1, bs, 1)
+            cache.update_and_fetch(k, k)
+            pos += bs
+            ref.extend(range(pos - bs, pos))
+
+            reject = round_i % bs
+            if reject:
+                n = cache.trim(reject)
+                self.assertEqual(n, reject)
+                ref = ref[:-reject]
+                pos -= reject
+
+            keys = cache.keys[..., : cache._idx, :].reshape(-1).tolist()
+            self.assertEqual(keys, ref[len(ref) - cache._idx :])
+            self.assertEqual(cache._idx, cache.offset - cache.start_position)
+            self.assertEqual(cache.offset, len(ref))
+            self.assertEqual(cache.start_position, len(ref) - cache._idx)
+            # The live window never exceeds the buffered target.
+            self.assertLessEqual(cache._idx, 16 + 64)
+
+        # Window drops did happen - the window is a tail slice, not all of ref.
+        self.assertLess(cache._idx, len(ref))
+
+    def test_from_cache_preserves_window(self):
+        from mlx_lm.models.dflash2 import BufferedRotatingKVCache
+
+        src = RotatingKVCache(max_size=8, keep=0)
+        kv = mx.arange(20, dtype=mx.float32).reshape(1, 1, 20, 1)
+        src.update_and_fetch(kv, kv)
+
+        cache = BufferedRotatingKVCache.from_cache(src, buffer_size=64)
+        self.assertTrue(cache.is_trimmable())
+        self.assertEqual(cache.offset, src.offset)
+        keys = cache.keys[..., : cache._idx, :].reshape(-1).tolist()
+        self.assertEqual(keys, list(range(12, 20)))
+
+        n = cache.trim(3)
+        self.assertEqual(n, 3)
+        keys = cache.keys[..., : cache._idx, :].reshape(-1).tolist()
+        self.assertEqual(keys, list(range(12, 17)))
+
+
 if __name__ == "__main__":
     unittest.main()

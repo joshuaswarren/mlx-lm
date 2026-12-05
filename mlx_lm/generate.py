@@ -890,6 +890,347 @@ def speculative_generate_step(
             _rewind_cache(num_draft, n, saved, verify_tokens)
 
 
+def _dflash_next_block_size(
+    draft_model: nn.Module,
+    requested_block_total: int,
+    remaining_budget: int,
+    initial_block_size: Optional[int] = None,
+) -> int:
+    """Choose the next DFlash verify block size from recent acceptance."""
+    block_total = min(requested_block_total, remaining_budget)
+    if block_total <= 1:
+        return block_total
+    if getattr(draft_model, "prefer_requested_block_size", False):
+        return block_total
+
+    accept_lens = getattr(draft_model, "accept_lens", None) or []
+    draft_lens = getattr(draft_model, "draft_lens", None) or []
+    recent = [
+        (float(a), int(d))
+        for a, d in zip(accept_lens[-8:], draft_lens[-8:])
+        if int(d) > 0
+    ]
+    if not recent:
+        if initial_block_size is not None:
+            return min(block_total, max(2, int(initial_block_size)))
+        return block_total
+
+    current = min(block_total, max(2, recent[-1][1] + 1))
+    min_total = min(
+        block_total,
+        max(2, int(getattr(draft_model, "dflash_min_block_size", 4))),
+    )
+    drafted = sum(d for _, d in recent)
+    accepted = sum(a for a, _ in recent)
+    accept_rate = accepted / drafted
+    mean_accept = accepted / len(recent)
+
+    if accept_rate < 0.30 or mean_accept < 2.0:
+        if current >= 8:
+            return max(min_total, min(block_total, current // 2))
+        return max(min_total, min(block_total, current - 2))
+    if accept_rate < 0.50:
+        return max(min_total, min(block_total, current - 2))
+    full_hits = sum(1 for a, d in recent if a >= d)
+    if accept_rate >= 0.85 and full_hits / len(recent) >= 0.75:
+        return min(block_total, current + 2)
+    return min(block_total, current)
+
+
+def _dflash_block_total(draft_model: nn.Module, draft_block_size: Optional[int]) -> int:
+    if draft_block_size is not None:
+        return int(draft_block_size)
+    configured = int(draft_model.config.block_size)
+    runtime = getattr(draft_model.config, "runtime_block_size", None)
+    if runtime is None:
+        runtime = getattr(draft_model, "default_runtime_block_size", None)
+        return configured if runtime is None else max(1, int(runtime))
+    return min(configured, max(1, int(runtime)))
+
+
+def _speculative_walk(
+    draft_tokens: mx.array,
+    target_tokens: mx.array,
+    budget: int,
+) -> Tuple[int, List[int]]:
+    """Accept drafted tokens up to the first mismatch with the target's
+    greedy choice, then take the target's bonus at that position."""
+    n_draft = int(draft_tokens.shape[-1])
+    draft_row = draft_tokens.reshape(-1).tolist()[:n_draft]
+    target_row = target_tokens.reshape(-1).tolist()
+
+    accepted = n_draft
+    for i, (draft_tok, target_tok) in enumerate(zip(draft_row, target_row)):
+        if draft_tok != target_tok:
+            accepted = i
+            break
+
+    new_tokens = draft_row[:accepted] + target_row[accepted : accepted + 1]
+    return accepted, new_tokens[:budget]
+
+
+def dflash_generate_step(
+    prompt: mx.array,
+    model: nn.Module,
+    draft_model: nn.Module,
+    stream: mx.Stream | mx.ThreadLocalStream = generation_stream,
+    *,
+    num_draft_tokens: Optional[int] = None,
+    max_tokens: int = 256,
+    sampler: Optional[Sampler] = None,
+    logits_processors: Optional[List[LogitsProcessor]] = None,
+    prompt_cache: Optional[Any] = None,
+    prefill_step_size: int = 512,
+    kv_bits: Optional[int] = None,
+    kv_group_size: int = 64,
+    quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+    draft_block_size: Optional[int] = None,
+) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
+    """Greedy DFlash2 block-diffusion speculative decoding.
+
+    The draft proposes a block of ``block_size - 1`` tokens conditioned on
+    hidden states the target captured at ``config.target_layer_ids``; the
+    target verifies the whole block in one forward pass and the accepted
+    prefix is committed. Greedy sampling only.
+    """
+    sampler = sampler or greedy_sampler
+    if sampler is not greedy_sampler:
+        raise ValueError("dflash_generate_step currently supports greedy sampling only")
+
+    y = prompt.astype(mx.uint32)
+    model_cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
+    model_cache = model_cache[: len(getattr(model, "model", model).layers)]
+    target_layer_ids = list(draft_model.config.target_layer_ids)
+
+    quantize_cache_fn = functools.partial(
+        maybe_quantize_kv_cache,
+        quantized_kv_start=quantized_kv_start,
+        kv_group_size=kv_group_size,
+        kv_bits=kv_bits,
+    )
+
+    def _capture_step(tokens):
+        captured: List[mx.array] = []
+        logits = model(
+            tokens[None],
+            cache=model_cache,
+            capture_layer_ids=target_layer_ids,
+            capture_sink=captured,
+        )
+        return logits, captured
+
+    # Prefill: run the prompt through in chunks, accumulating the per-layer
+    # captures that form the draft's target context.
+    caps = None
+    i = 0
+    logits = None
+    while y.size - i > 1:
+        n_to_process = min(prefill_step_size, y.size - i - 1)
+        chunk = y[i : i + n_to_process]
+        _, captured = _capture_step(chunk)
+        if caps is None:
+            caps = captured
+        else:
+            caps = [mx.concatenate([a, b], axis=1) for a, b in zip(caps, captured)]
+        i += n_to_process
+    logits, captured = _capture_step(y[i:])
+    if caps is None:
+        caps = captured
+    else:
+        caps = [mx.concatenate([a, b], axis=1) for a, b in zip(caps, captured)]
+    hidden = mx.concatenate(caps, axis=-1)
+
+    quantize_cache_fn(model_cache)
+
+    prev_tokens = y if logits_processors else None
+    logprobs = logits[:, -1, :]
+    if logits_processors:
+        tokens_hist = y
+        for processor in logits_processors:
+            logprobs = processor(tokens_hist, logprobs)
+    y_bonus = sampler(logprobs)
+    mx.eval(y_bonus, hidden)
+    b = y_bonus.item()
+
+    draft_cache = draft_model.reset(model)
+    block_total = _dflash_block_total(draft_model, draft_block_size)
+    initial_block_size = getattr(draft_model, "dflash_initial_block_size", None)
+
+    def _save_state(cache):
+        saved = []
+        for c in cache:
+            if c.is_trimmable():
+                saved.append(None)
+                continue
+            s = c.state
+            # ArraysCache.state returns a tuple holding its live cache
+            # list; __setitem__ mutates that list, so copy the container
+            # (the arrays inside are rebound, never written in place).
+            saved.append(tuple(list(e) if isinstance(e, list) else e for e in s))
+        return saved
+
+    def _begin_spec_checkpoints(cache, n_steps):
+        if n_steps <= 1:
+            return
+        for c in cache:
+            if not c.is_trimmable() and hasattr(c, "cache"):
+                c._spec_history = [None] * len(c.cache)
+
+    def _clear_spec_checkpoints(cache):
+        for c in cache:
+            if getattr(c, "_spec_history", None) is not None:
+                c._spec_history = None
+
+    def _can_rewind_from_checkpoints(cache, n_steps):
+        if n_steps <= 1:
+            return False
+        for c in cache:
+            if c.is_trimmable():
+                continue
+            hist = getattr(c, "_spec_history", None)
+            if hist is None or not hasattr(c, "cache") or len(hist) != len(c.cache):
+                return False
+            for slot, val in enumerate(c.cache):
+                if val is not None and (
+                    hist[slot] is None or len(hist[slot]) != n_steps
+                ):
+                    return False
+        return True
+
+    def _rewind(num_reject, num_commit, block_rows, verify_tokens, saved):
+        if num_reject == 0:
+            return
+        num_accept = num_commit - 1
+        if _can_rewind_from_checkpoints(model_cache, block_rows):
+            # O(1) rollback from per-token checkpoints recorded during
+            # the T=K+1 verify pass — zero full-model replay forwards.
+            for c in model_cache:
+                if c.is_trimmable():
+                    c.trim(num_reject)
+                else:
+                    for slot, hlist in enumerate(c._spec_history):
+                        if hlist is not None:
+                            c[slot] = hlist[num_accept]
+            return
+        replay = any(s is not None for s in saved)
+        for c, s in zip(model_cache, saved):
+            if c.is_trimmable():
+                # A replayed forward re-writes the committed rows too, so
+                # drop the whole block rather than only the rejected tail.
+                c.trim(block_rows if replay else num_reject)
+            else:
+                c.state = s
+        if replay:
+            # Rebuild non-trimmable state (e.g. gated-deltanet slots) up to
+            # the acceptance boundary.
+            model(
+                verify_tokens[:, :num_commit],
+                cache=model_cache,
+            )
+            quantize_cache_fn(model_cache)
+
+    emitted = 1
+    yield (
+        int(b),
+        (logprobs - mx.logsumexp(logprobs, keepdims=True)).squeeze(0),
+        False,
+    )
+
+    unlimited = max_tokens < 0
+    while unlimited or emitted < max_tokens:
+        bs = _dflash_next_block_size(
+            draft_model,
+            block_total,
+            block_total if unlimited else max_tokens - emitted + 1,
+            initial_block_size,
+        )
+        if bs <= 1:
+            break
+
+        with mx.stream(stream):
+            draft_tokens = draft_model.draft_block(b, hidden, draft_cache, bs, sampler)
+            mx.async_eval(draft_tokens)
+
+            verify_input = mx.concatenate(
+                [mx.array([[b]], dtype=draft_tokens.dtype), draft_tokens], axis=1
+            )
+            saved = _save_state(model_cache)
+            _begin_spec_checkpoints(model_cache, bs)
+            captured = []
+            logits = model(
+                verify_input,
+                cache=model_cache,
+                capture_layer_ids=target_layer_ids,
+                capture_sink=captured,
+            )
+            quantize_cache_fn(model_cache)
+            verify_logits = logits[0]
+            if logits_processors:
+                proc_logits = []
+                for row in range(verify_logits.shape[0]):
+                    hist = mx.concatenate([prev_tokens, verify_input[0, : row + 1]])
+                    row_lp = verify_logits[row]
+                    for processor in logits_processors:
+                        row_lp = processor(hist, row_lp)
+                    proc_logits.append(row_lp)
+                verify_logits = mx.stack(proc_logits)
+            target_tokens = sampler(verify_logits)
+            hidden_new = mx.concatenate(captured, axis=-1)
+            mx.eval(target_tokens, hidden_new, draft_tokens)
+
+            accepted, new_tokens = _speculative_walk(
+                draft_tokens,
+                target_tokens,
+                bs if unlimited else max_tokens - emitted,
+            )
+            draft_model.accept_lens.append(float(accepted))
+            if hasattr(draft_model, "draft_lens"):
+                draft_model.draft_lens.append(int(bs) - 1)
+
+            # The verify forward commits every row including tokens past
+            # the emission budget, so rewind anything not emitted.
+            num_commit = len(new_tokens)
+            num_reject = bs - num_commit
+            hidden = hidden_new[:, :num_commit, :]
+            b = new_tokens[-1]
+
+            _rewind(num_reject, num_commit, bs, verify_input, saved)
+            _clear_spec_checkpoints(model_cache)
+
+            if prev_tokens is not None:
+                prev_tokens = mx.concatenate(
+                    [prev_tokens, mx.array(new_tokens, dtype=mx.uint32)]
+                )
+
+        verify_logprobs = verify_logits - mx.logsumexp(
+            verify_logits, axis=-1, keepdims=True
+        )
+        for idx, tok in enumerate(new_tokens):
+            yield tok, verify_logprobs[idx], idx < accepted
+            emitted += 1
+            if not unlimited and emitted >= max_tokens:
+                return
+
+    # The draft stalled: decode the rest one token at a time.
+    y_cur = b
+    while unlimited or emitted < max_tokens:
+        logits = model(
+            mx.array([[y_cur]], dtype=mx.uint32),
+            cache=model_cache,
+        )
+        quantize_cache_fn(model_cache)
+        logprobs = logits[0, -1]
+        if logits_processors:
+            prev_tokens = mx.concatenate([prev_tokens, mx.array([y_cur], mx.uint32)])
+            for processor in logits_processors:
+                logprobs = processor(prev_tokens, logprobs)
+        y_cur = sampler(logprobs)
+        mx.eval(y_cur)
+        y_int = int(y_cur.item())
+        yield y_int, logprobs - mx.logsumexp(logprobs), False
+        emitted += 1
+
+
 def stream_generate(
     model: nn.Module,
     tokenizer: Union[PreTrainedTokenizer, TokenizerWrapper],
@@ -950,9 +1291,14 @@ def stream_generate(
     else:
         kwargs.pop("max_kv_size", None)
         kwargs.pop("prompt_progress_callback", None)
-        token_generator = speculative_generate_step(
-            prompt, model, draft_model, stream, **kwargs
+        step = (
+            dflash_generate_step
+            if getattr(getattr(draft_model, "config", None), "model_type", "")
+            == "dflash2"
+            or getattr(getattr(draft_model, "config", None), "target_layer_ids", None)
+            else speculative_generate_step
         )
+        token_generator = step(prompt, model, draft_model, stream, **kwargs)
     with wired_limit(model, [stream]):
         tic = time.perf_counter()
         for n, (token, logprobs, from_draft) in enumerate(token_generator):

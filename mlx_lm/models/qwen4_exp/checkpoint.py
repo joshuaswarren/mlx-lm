@@ -226,6 +226,9 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
                 flush=True,
             )
             del full
+
+    has_mtp = getattr(model, "mtp", None) is not None
+
     out, experts = {}, {}
     for k, v in weights.items():
         # The MTP head is kept: the draft head module binds it for
@@ -234,7 +237,11 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             k = "mtp." + k[len("model.mtp.") :]
         elif k.startswith("model.language_model.mtp."):
             k = "mtp." + k[len("model.language_model.mtp.") :]
-        if k.startswith(("model.visual.", "visual.", "vision_tower.")):
+        if k.startswith("mtp.") and not has_mtp:
+            continue
+        if k.startswith(
+            ("model.visual.", "visual.", "vision_tower.", "model.vision_tower.")
+        ):
             continue
 
         # Prefixes: HF `model.language_model.`, mlx-vlm `language_model.`.

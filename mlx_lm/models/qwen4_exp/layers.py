@@ -1005,6 +1005,7 @@ def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
 class DecoderLayer(nn.Module):
     def __init__(self, args: TextArgs, *, layer_idx: int):
         super().__init__()
+        self.layer_idx = layer_idx
         self.layer_type = args.layer_types[layer_idx]
         if self.layer_type == "linear_attention":
             self.linear_attn = GatedDeltaNet(args)

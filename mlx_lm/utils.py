@@ -62,6 +62,7 @@ MODEL_REMAPPING = {
 
 MODEL_ARCHITECTURE_REMAPPING = {
     ("bailing_hybrid", "BailingMoeV3ForCausalLM"): "bailing_moe_v3",
+    ("qwen3", "DFlash2DraftModel"): "dflash2",
 }
 
 MAX_FILE_SIZE_GB = 5

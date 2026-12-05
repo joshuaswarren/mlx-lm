@@ -113,6 +113,8 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         ids: mx.array,
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
+        capture_layer_ids: list[int] | None = None,
+        capture_sink: list[mx.array] | None = None,
     ) -> mx.array:
         held = self.pipeline_layers
         if cache is None:
@@ -154,8 +156,13 @@ class Qwen4ExpModel(PipelineMixin, nn.Module):
         )
 
         pos0 = attn_cache[0].offset if attn_cache is not None else 0
+        capture = set(capture_layer_ids or ())
         for layer, c in zip(held, cache, strict=True):
             h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+            if capture_sink is not None and layer.layer_idx in capture:
+                # Mixed single-stream hidden, same shape the draft's fc
+                # projection consumes per tapped layer.
+                capture_sink.append(self.hyper_connection_mixer(h))
 
         # Keep the pre-final-mixer multi-stream where the MTP draft head
         # can reach it, prefixed by the previous call's tail stream so a
@@ -212,8 +219,16 @@ class Model(nn.Module):
         inputs: mx.array,
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
+        capture_layer_ids: list[int] | None = None,
+        capture_sink: list[mx.array] | None = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        out = self.model(
+            inputs,
+            cache,
+            input_embeddings,
+            capture_layer_ids=capture_layer_ids,
+            capture_sink=capture_sink,
+        )
         if self.args.text.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)
