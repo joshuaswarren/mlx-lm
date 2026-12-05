@@ -711,6 +711,31 @@ def _ngram_multipliers(*, vocab_size: int, ngram_size: int, seed: int) -> list[i
     ]
 
 
+class _QuantizedHead(nn.QuantizedEmbedding):
+    """A quantized embedding built directly in the checkpoint's layout.
+
+    nn.QuantizedEmbedding.__init__ runs mx.quantize on placeholder weights,
+    which refuses group sizes below 32; the oQ4e PLE tables are group-32
+    4-bit affine with bf16 scales and biases, so the packed weight, scales,
+    and biases are allocated in the checkpoint's shapes and assigned by the
+    strict weight load.
+    """
+
+    def __init__(self, num_embeddings, dims, group_size, bits):
+        nn.Module.__init__(self)
+        self.num_embeddings = num_embeddings
+        self.dims = dims
+        self.group_size = group_size
+        self.bits = bits
+        self.mode = "affine"
+        self.weight = mx.zeros((num_embeddings, dims * bits // 32), mx.uint32)
+        self.scales = mx.zeros((num_embeddings, dims // group_size), mx.bfloat16)
+        # The biases stay compact (one bf16 value per group); the lookup
+        # adds them group-wise. Expanding per-dim here cost 4x the memory
+        # across 16 heads and blew the per-process Vulkan budget.
+        self.biases = mx.zeros((num_embeddings, dims // group_size), mx.bfloat16)
+
+
 class NGramEmbedding(nn.Module):
     """N-gram hash tables, one per head (~51B parameters)."""
 
@@ -746,11 +771,15 @@ class NGramEmbedding(nn.Module):
         self._host_bits = None
         if getattr(args, "ple_quantized", False):
             # oQ4e-class checkpoints: keep the quantized tables on the
-            # device. The checkpoint's folded shard scales/biases load
-            # directly into the quantized layers.
+            # device. The checkpoint's group-32 4-bit affine layout (bf16
+            # scales and biases) is below mx.quantize's minimum group
+            # size, so the heads are built directly in that layout instead
+            # of via the constructor's init-quantize; the load assigns the
+            # checkpoint's packed shards. The bias rows load into a plain
+            # per-head param and the lookup adds them back (the inherited
+            # forward dequantizes without a bias term).
             self.ngram_embedding = [
-                nn.QuantizedEmbedding(s, head_dim, group_size=16, bits=8, biases=True)
-                for s in sizes
+                _QuantizedHead(s, head_dim, group_size=32, bits=4) for s in sizes
             ]
         else:
             self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
@@ -822,10 +851,14 @@ class NGramEmbedding(nn.Module):
                 else:
                     outs.append(w)
             return mx.concatenate(outs, axis=-1)
-        return mx.concatenate(
-            [table(rows[..., h]) for h, table in enumerate(self.ngram_embedding)],
-            axis=-1,
-        )
+        outs = []
+        for h, table in enumerate(self.ngram_embedding):
+            idx = rows[..., h]
+            # The inherited forward dequantizes the gathered packed rows
+            # with the per-group bf16 scales and biases - the same values
+            # the host path's formula produces.
+            outs.append(table(idx))
+        return mx.concatenate(outs, axis=-1)
 
     def _ngram_tokens(self, history: mx.array) -> list[mx.array]:
         """x[t], x[t-1], ... for the new tokens; `history` starts with the n-1

@@ -1,5 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
+import os
 import re
 
 import mlx.core as mx
@@ -172,11 +173,7 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             heap = int(mx.device_info().get("max_recommended_working_set_size", 0))
         except Exception:
             heap = 0
-        # The recommended working set is NOT the allocator budget: on jwm2
-        # (Honeykrisp over Vulkan) the driver OOMs near ~16 GiB active while
-        # reporting a 66.6 GiB working set. Admit only when everything fits
-        # a quarter of it, which tracks the real budget on this backend.
-        park = heap <= 0 or (weights_bytes + ple_bytes) > int(heap * 0.25)
+        park = heap <= 0 or (weights_bytes + ple_bytes) > int(heap * 0.8)
         if not park:
             # Vulkan gathers bind one storage buffer per table; a single
             # assembled table above the per-binding range cannot be kept
@@ -195,6 +192,14 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             park = biggest > cap
     else:
         park = False
+    if os.environ.get("MLX_OMARCHY_PLE_PARK"):
+        park = os.environ["MLX_OMARCHY_PLE_PARK"] not in ("0", "false")
+    # One line per load: the gate decision as finally taken, after any
+    # MLX_OMARCHY_PLE_PARK override.
+    print(
+        f"[ple-gate] keys={len(ple_keys)} park={park}",
+        flush=True,
+    )
     ple_raw = {}
     if park:
         for k in ple_keys:
@@ -217,17 +222,31 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             emb = model.model.layers[lay].ple.ple_embedding
             ks = [by_i[i] for i in sorted(by_i)]
             dt = weights[ks[0]].dtype
-            full = np.concatenate(
-                [np.asarray(weights[k].view(mx.uint8)) for k in ks], axis=0
-            )
-            start = 0
+            # Assemble and upload ONE head at a time: a whole-table numpy
+            # concatenate peaks ~13 GB of host RAM and OOM-kills on hosts
+            # where the desktop already holds most of it. The head's rows
+            # span the shard row-chunks, so slice only the shards each
+            # head needs (~500 MB peak) and eval the upload before
+            # dropping the numpy piece.
+            rows_per_shard = weights[ks[0]].shape[0]
             mod_base = base[: -len(".shards")]
+            start = 0
             for h, n in enumerate(emb.head_vocab_sizes):
                 n = int(n)
                 if n > 0:
-                    weights[f"{mod_base}.{h}.{name}"] = mx.array(
-                        full[start : start + n]
-                    ).view(dt)
+                    end = start + n
+                    first, last = start // rows_per_shard, (end - 1) // rows_per_shard
+                    pieces = []
+                    for i in range(first, last + 1):
+                        lo = max(start - i * rows_per_shard, 0)
+                        hi = min(end - i * rows_per_shard, rows_per_shard)
+                        pieces.append(np.asarray(weights[ks[i]].view(mx.uint8))[lo:hi])
+                    piece = np.concatenate(pieces, axis=0)
+                    key = f"{mod_base}.{h}.{name}"
+                    weights[key] = mx.array(piece).view(dt)
+                    mx.eval(weights[key])
+                    print(f"[ple-assembly] {key} rows={n}", flush=True)
+                    del piece, pieces
                 start += n
             for k in ks:
                 del weights[k]
