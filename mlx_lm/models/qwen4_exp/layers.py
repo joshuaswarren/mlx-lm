@@ -778,8 +778,13 @@ class NGramEmbedding(nn.Module):
             # checkpoint's packed shards. The bias rows load into a plain
             # per-head param and the lookup adds them back (the inherited
             # forward dequantizes without a bias term).
+            # One concatenated table per layer (sum of head_vocab_sizes
+            # rows): a single take + dequantize per layer replaces 16
+            # per-head dispatch pairs per token. Single allocations of the
+            # resulting ~10 GB buffer are supported by the driver (the
+            # 64 GiB per-client window, measured).
             self.ngram_embedding = [
-                _QuantizedHead(s, head_dim, group_size=32, bits=4) for s in sizes
+                _QuantizedHead(sum(sizes), head_dim, group_size=32, bits=4)
             ]
         else:
             self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
@@ -851,14 +856,12 @@ class NGramEmbedding(nn.Module):
                 else:
                     outs.append(w)
             return mx.concatenate(outs, axis=-1)
-        outs = []
-        for h, table in enumerate(self.ngram_embedding):
-            idx = rows[..., h]
-            # The inherited forward dequantizes the gathered packed rows
-            # with the per-group bf16 scales and biases - the same values
-            # the host path's formula produces.
-            outs.append(table(idx))
-        return mx.concatenate(outs, axis=-1)
+        # The per-head row ids plus the head offsets index the one
+        # concatenated table; the inherited forward dequantizes the
+        # gathered packed rows with the per-group bf16 scales and biases.
+        table = self.ngram_embedding[0]
+        idx = (rows + self._offsets).reshape(-1)
+        return table(idx).reshape(rows.shape[:-1] + (rows.shape[-1] * table.dims,))
 
     def _ngram_tokens(self, history: mx.array) -> list[mx.array]:
         """x[t], x[t-1], ... for the new tokens; `history` starts with the n-1
