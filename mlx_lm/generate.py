@@ -1130,13 +1130,18 @@ def dflash_generate_step(
             quantize_cache_fn(model_cache)
 
     emitted = 1
-    yield int(b), None, False
+    yield (
+        int(b),
+        (logprobs - mx.logsumexp(logprobs, keepdims=True)).squeeze(0),
+        False,
+    )
 
-    while emitted < max_tokens:
+    unlimited = max_tokens < 0
+    while unlimited or emitted < max_tokens:
         bs = _dflash_next_block_size(
             draft_model,
             block_total,
-            max_tokens - emitted + 1,
+            block_total if unlimited else max_tokens - emitted + 1,
             initial_block_size,
         )
         if bs <= 1:
@@ -1163,7 +1168,7 @@ def dflash_generate_step(
             if logits_processors:
                 proc_logits = []
                 for row in range(verify_logits.shape[0]):
-                    hist = mx.concatenate([prev_tokens, verify_input[0, :row]])
+                    hist = mx.concatenate([prev_tokens, verify_input[0, : row + 1]])
                     row_lp = verify_logits[row]
                     for processor in logits_processors:
                         row_lp = processor(hist, row_lp)
@@ -1174,13 +1179,17 @@ def dflash_generate_step(
             mx.eval(target_tokens, hidden_new, draft_tokens)
 
             accepted, new_tokens = _speculative_walk(
-                draft_tokens, target_tokens, max_tokens - emitted
+                draft_tokens,
+                target_tokens,
+                bs if unlimited else max_tokens - emitted,
             )
             draft_model.accept_lens.append(float(accepted))
             if hasattr(draft_model, "draft_lens"):
                 draft_model.draft_lens.append(int(bs) - 1)
 
-            num_commit = accepted + 1
+            # The verify forward commits every row including tokens past
+            # the emission budget, so rewind anything not emitted.
+            num_commit = len(new_tokens)
             num_reject = bs - num_commit
             hidden = hidden_new[:, :num_commit, :]
             b = new_tokens[-1]
@@ -1190,18 +1199,21 @@ def dflash_generate_step(
 
             if prev_tokens is not None:
                 prev_tokens = mx.concatenate(
-                    [prev_tokens, verify_input[0, :num_commit]]
+                    [prev_tokens, mx.array(new_tokens, dtype=mx.uint32)]
                 )
 
+        verify_logprobs = verify_logits - mx.logsumexp(
+            verify_logits, axis=-1, keepdims=True
+        )
         for idx, tok in enumerate(new_tokens):
-            yield tok, None, idx < accepted
+            yield tok, verify_logprobs[idx], idx < accepted
             emitted += 1
-            if emitted >= max_tokens:
+            if not unlimited and emitted >= max_tokens:
                 return
 
     # The draft stalled: decode the rest one token at a time.
     y_cur = b
-    while emitted < max_tokens:
+    while unlimited or emitted < max_tokens:
         logits = model(
             mx.array([[y_cur]], dtype=mx.uint32),
             cache=model_cache,
@@ -1215,7 +1227,7 @@ def dflash_generate_step(
         y_cur = sampler(logprobs)
         mx.eval(y_cur)
         y_int = int(y_cur.item())
-        yield y_int, None, False
+        yield y_int, logprobs - mx.logsumexp(logprobs), False
         emitted += 1
 
 

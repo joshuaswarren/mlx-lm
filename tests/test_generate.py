@@ -1061,10 +1061,6 @@ class TestGenerate(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestDFlashBlockSize(unittest.TestCase):
     def _draft(self, **kw):
         return types.SimpleNamespace(**kw)
