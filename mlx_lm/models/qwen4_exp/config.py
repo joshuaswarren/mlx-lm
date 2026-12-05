@@ -60,6 +60,7 @@ class TextArgs(BaseModelArgs):
     mtp_num_hidden_layers: int = 0
     rope_theta: float = field(init=False)
     partial_rotary_factor: float = field(init=False)
+    ple_quantized: bool = False
 
     def __post_init__(self) -> None:
         self.rope_theta = float(self.rope_parameters["rope_theta"])
@@ -84,7 +85,20 @@ class TextArgs(BaseModelArgs):
 class ModelArgs(BaseModelArgs):
     model_type: str
     text_config: dict[str, Any]
+    quantization_config: dict[str, Any] = field(default_factory=dict)
     text: TextArgs = field(init=False)
 
     def __post_init__(self) -> None:
         self.text = TextArgs.from_dict(self.text_config)
+        # The PLE n-gram tables stay resident as quantized embeddings only
+        # for checkpoints that store per-tensor overrides over the PLE
+        # shards (oQ4e-class: group-16 8-bit affine with bf16 scales and
+        # biases - what the host path's _host_bits/_host_gs math derives
+        # from the tensor shapes, and what the layers assemble). Any other
+        # quant_method (fp8 and friends) leaves plain float embeddings; the
+        # strict weight load then fails loud on a layout mismatch instead
+        # of misassembling.
+        self.text.ple_quantized = any(
+            "ple_embedding.ngram_embedding.shards." in k
+            for k in (self.quantization_config or {})
+        )

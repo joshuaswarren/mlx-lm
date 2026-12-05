@@ -711,6 +711,27 @@ def _ngram_multipliers(*, vocab_size: int, ngram_size: int, seed: int) -> list[i
     ]
 
 
+class _QuantizedHead(nn.QuantizedEmbedding):
+    """A quantized embedding built directly in the checkpoint's layout.
+
+    nn.QuantizedEmbedding.__init__ runs mx.quantize on placeholder weights,
+    which refuses group sizes below 32; the oQ4e PLE tables are group-16
+    8-bit affine with bf16 scales and biases, so the packed weight, scales,
+    and biases are allocated in the checkpoint's shapes and assigned by the
+    strict weight load.
+    """
+
+    def __init__(self, num_embeddings, dims, group_size, bits):
+        nn.Module.__init__(self)
+        self.num_embeddings = num_embeddings
+        self.dims = dims
+        self.group_size = group_size
+        self.bits = bits
+        self.weight = mx.zeros((num_embeddings, dims * bits // 32), mx.uint32)
+        self.scales = mx.zeros((num_embeddings, dims // group_size), mx.bfloat16)
+        self.biases = mx.zeros((num_embeddings, dims // group_size), mx.bfloat16)
+
+
 class NGramEmbedding(nn.Module):
     """N-gram hash tables, one per head (~51B parameters)."""
 
@@ -735,14 +756,29 @@ class NGramEmbedding(nn.Module):
             total += s
         self.head_vocab_sizes = sizes
         self.head_dim = head_dim
-        # Host-RAM tables filled by checkpoint.sanitize: ~13 GB of n-gram
-        # weights never enter the Vulkan heap; only the looked-up rows do.
+        # Host-RAM tables filled by checkpoint.sanitize when the device heap
+        # cannot hold them (~13 GB on constrained parts): only the looked-up
+        # rows enter the Vulkan heap, at the cost of a host round trip per
+        # lookup (~44 ms GPU-idle per stall, measured on the 35B census).
+        # When the heap admits the tables they stay resident as quantized
+        # embeddings and the host path never runs.
         self._host_tables = {}
         self._host_gs = None
         self._host_bits = None
-        # Kept for checkpoint layouts that are not host-offloaded;
-        # checkpoint.sanitize clears the list when it parks the tables.
-        self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
+        if getattr(args, "ple_quantized", False):
+            # oQ4e-class checkpoints: keep the quantized tables on the
+            # device. The checkpoint's group-16 8-bit affine layout (bf16
+            # scales and biases) is below mx.quantize's minimum group
+            # size, so the heads are built directly in that layout instead
+            # of via the constructor's init-quantize; the load assigns the
+            # checkpoint's packed shards. The bias rows load into a plain
+            # per-head param and the lookup adds them back (the inherited
+            # forward dequantizes without a bias term).
+            self.ngram_embedding = [
+                _QuantizedHead(s, head_dim, group_size=16, bits=8) for s in sizes
+            ]
+        else:
+            self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
 
         mults = _ngram_multipliers(
             vocab_size=args.vocab_size,
@@ -811,10 +847,15 @@ class NGramEmbedding(nn.Module):
                 else:
                     outs.append(w)
             return mx.concatenate(outs, axis=-1)
-        return mx.concatenate(
-            [table(rows[..., h]) for h, table in enumerate(self.ngram_embedding)],
-            axis=-1,
-        )
+        outs = []
+        for h, table in enumerate(self.ngram_embedding):
+            idx = rows[..., h]
+            out = table(idx)
+            biases = getattr(table, "biases", None)
+            if biases is not None:
+                out = out + biases[idx]
+            outs.append(out)
+        return mx.concatenate(outs, axis=-1)
 
     def _ngram_tokens(self, history: mx.array) -> list[mx.array]:
         """x[t], x[t-1], ... for the new tokens; `history` starts with the n-1

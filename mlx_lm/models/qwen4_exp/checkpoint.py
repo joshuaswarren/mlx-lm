@@ -3,6 +3,7 @@
 import re
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 __all__ = [
@@ -135,14 +136,125 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
                 weights[q] = v * scale
 
     # The PLE n-gram tables (~13 GB) cannot live in the Vulkan heap on
-    # 32-64 GB hosts: download them to host RAM and drop the mx copies,
+    # constrained hosts: download them to host RAM and drop the mx copies,
     # after `weight_scale` has folded into the shard values. bf16 is
     # parked as uint16 bits (a bitcast needs no GPU op).
+    # Heap-gated (R28): when the device heap admits the tables alongside
+    # the rest of the model, leave the quantized shards in `weights` -
+    # the PLE layers load as quantized embeddings (the checkpoint's
+    # own group-16 8-bit affine scheme) and every decode
+    # token skips the host round trip (measured: 40-50 ms GPU-idle per
+    # round trip, 7 stalls per 16-token census, 48% GPU-idle share).
+    ple_keys = [k for k in weights if ".ple.ple_embedding.ngram_embedding.shards." in k]
+    if ple_keys:
+        # Keep resident only when the layers actually built quantized
+        # tables (config.ple_quantized); a float-embedding model cannot
+        # bind packed shards, so park them instead and let the host path
+        # dequantize.
+        first_head = None
+        for layer in model.model.layers:
+            ple = getattr(layer, "ple", None)
+            emb = getattr(ple, "ple_embedding", None) if ple else None
+            if emb is not None and emb.ngram_embedding:
+                first_head = emb.ngram_embedding[0]
+                break
+        if not isinstance(first_head, nn.QuantizedEmbedding):
+            ple_keys = []
+    if ple_keys:
+        ple_bytes = sum(weights[k].nbytes for k in ple_keys)
+        weights_bytes = sum(
+            v.nbytes
+            for k, v in weights.items()
+            if ".ple.ple_embedding.ngram_embedding.shards." not in k
+        )
+        heap = 0
+        try:
+            heap = int(mx.device_info().get("max_recommended_working_set_size", 0))
+        except Exception:
+            heap = 0
+        # The recommended working set is NOT the allocator budget: on jwm2
+        # (Honeykrisp over Vulkan) the driver OOMs near ~16 GiB active while
+        # reporting a 66.6 GiB working set. Admit only when everything fits
+        # a quarter of it, which tracks the real budget on this backend.
+        park = heap <= 0 or (weights_bytes + ple_bytes) > int(heap * 0.25)
+        if not park:
+            # Vulkan gathers bind one storage buffer per table; a single
+            # assembled table above the per-binding range cannot be kept
+            # resident. 2 GiB is conservative across current drivers.
+            cap = 2 * 1024**3
+            biggest = 0
+            for k in ple_keys:
+                base, si, name = k.rsplit(".", 2)
+                if name != "weight":
+                    continue
+                shp = weights[k].shape
+                row_bytes = int(np.prod(shp[1:])) * weights[k].dtype.size
+                lay = int(base.split(".layers.")[1].split(".")[0])
+                sizes = model.model.layers[lay].ple.ple_embedding.head_vocab_sizes
+                biggest = max(biggest, max(int(n) for n in sizes) * row_bytes)
+            park = biggest > cap
+    else:
+        park = False
+    print(
+        f"[ple-gate] keys={len(ple_keys)} park={park}",
+        flush=True,
+    )
     ple_raw = {}
-    for k in [k for k in weights if ".ple.ple_embedding.ngram_embedding.shards." in k]:
-        v = weights.pop(k)
-        ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype, v.shape[-1])
-        del v
+    if park:
+        for k in ple_keys:
+            v = weights.pop(k)
+            ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype, v.shape[-1])
+            del v
+    else:
+        # The per-head modules bind as `ngram_embedding.{h}.{name}`; the
+        # checkpoint splits each table into row-chunks spelled
+        # `ngram_embedding.shards.{i}.{name}` - concatenate and re-split
+        # by the per-head row counts, as the park path does for host RAM.
+        # The assembly runs in numpy: an on-device concatenate of the full
+        # table binds more than the per-storage-buffer range allows.
+        groups = {}
+        for k in ple_keys:
+            base, si, name = k.rsplit(".", 2)
+            groups.setdefault((base, name), {})[int(si)] = k
+        for (base, name), by_i in sorted(groups.items()):
+            lay = int(base.split(".layers.")[1].split(".")[0])
+            emb = model.model.layers[lay].ple.ple_embedding
+            ks = [by_i[i] for i in sorted(by_i)]
+            dt = weights[ks[0]].dtype
+            # Assemble and upload ONE head at a time: a whole-table numpy
+            # concatenate peaks ~13 GB of host RAM and OOM-kills on hosts
+            # where the desktop already holds most of it. The head's rows
+            # span the shard row-chunks, so slice only the shards each
+            # head needs (~500 MB peak) and eval the upload before
+            # dropping the numpy piece.
+            rows_per_shard = weights[ks[0]].shape[0]
+            mod_base = base[: -len(".shards")]
+            start = 0
+            for h, n in enumerate(emb.head_vocab_sizes):
+                n = int(n)
+                if n > 0:
+                    end = start + n
+                    first, last = start // rows_per_shard, (end - 1) // rows_per_shard
+                    pieces = []
+                    for i in range(first, last + 1):
+                        lo = max(start - i * rows_per_shard, 0)
+                        hi = min(end - i * rows_per_shard, rows_per_shard)
+                        pieces.append(np.asarray(weights[ks[i]].view(mx.uint8))[lo:hi])
+                    piece = np.concatenate(pieces, axis=0)
+                    if name == "biases":
+                        # The checkpoint stores one bias per group; the
+                        # dequantized row is per-dim. Expand each group's
+                        # bias across its dims so the lookup add is
+                        # elementwise.
+                        piece = np.repeat(piece, emb.head_dim // piece.shape[1], axis=1)
+                    key = f"{mod_base}.{h}.{name}"
+                    weights[key] = mx.array(piece).view(dt)
+                    mx.eval(weights[key])
+                    print(f"[ple-assembly] {key} rows={n}", flush=True)
+                    del piece, pieces
+                start += n
+            for k in ks:
+                del weights[k]
 
     out, experts = {}, {}
     for k, v in weights.items():
