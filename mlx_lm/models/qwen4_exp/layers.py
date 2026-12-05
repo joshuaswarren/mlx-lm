@@ -778,8 +778,13 @@ class NGramEmbedding(nn.Module):
             # checkpoint's packed shards. The bias rows load into a plain
             # per-head param and the lookup adds them back (the inherited
             # forward dequantizes without a bias term).
+            # One concatenated table per layer (sum of head_vocab_sizes
+            # rows): a single take + dequantize per layer replaces 16
+            # per-head dispatch pairs per token. Single allocations of the
+            # resulting ~10 GB buffer are supported by the driver (the
+            # 64 GiB per-client window, measured).
             self.ngram_embedding = [
-                _QuantizedHead(s, head_dim, group_size=32, bits=4) for s in sizes
+                _QuantizedHead(sum(sizes), head_dim, group_size=32, bits=4)
             ]
         else:
             self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
@@ -851,13 +856,24 @@ class NGramEmbedding(nn.Module):
                 else:
                     outs.append(w)
             return mx.concatenate(outs, axis=-1)
+        # The per-head row ids plus the head offsets index the one
+        # concatenated table; the inherited forward dequantizes the
+        # gathered packed rows with the per-group bf16 scales and biases.
+        tables = self.ngram_embedding
+        if len(tables) == 1:
+            # The single concatenated table (ple_quantized): the per-head
+            # row ids plus the head offsets index the whole table; the
+            # inherited forward dequantizes the gathered packed rows with
+            # the per-group bf16 scales and biases. One take + one
+            # dequantize per layer replaces 16 per-head dispatch pairs.
+            idx = (rows + self._offsets).reshape(-1)
+            return tables[0](idx).reshape(
+                rows.shape[:-1] + (rows.shape[-1] * tables[0].dims,)
+            )
+        # Float per-head tables (ple_quantized=False): one gather per head.
         outs = []
-        for h, table in enumerate(self.ngram_embedding):
-            idx = rows[..., h]
-            # The inherited forward dequantizes the gathered packed rows
-            # with the per-group bf16 scales and biases - the same values
-            # the host path's formula produces.
-            outs.append(table(idx))
+        for h, table in enumerate(tables):
+            outs.append(table(rows[..., h]))
         return mx.concatenate(outs, axis=-1)
 
     def _ngram_tokens(self, history: mx.array) -> list[mx.array]:
