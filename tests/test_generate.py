@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import random
+import types
 import unittest
 from typing import List
 
@@ -1058,6 +1059,73 @@ class TestGenerate(unittest.TestCase):
             stats.wall_time,
             places=6,
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestDFlashBlockSize(unittest.TestCase):
+    def _draft(self, **kw):
+        return types.SimpleNamespace(**kw)
+
+    def test_prefers_requested_block_size(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        draft = self._draft(prefer_requested_block_size=True)
+        self.assertEqual(_dflash_next_block_size(draft, 8, 100), 8)
+
+    def test_budget_clamps_block_total(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        draft = self._draft(prefer_requested_block_size=True)
+        self.assertEqual(_dflash_next_block_size(draft, 8, 5), 5)
+        self.assertEqual(_dflash_next_block_size(draft, 8, 1), 1)
+
+    def test_cold_start_uses_initial_block_size(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        draft = self._draft()
+        self.assertEqual(
+            _dflash_next_block_size(draft, 8, 100, initial_block_size=3), 3
+        )
+        draft2 = self._draft(accept_lens=[], draft_lens=[])
+        self.assertEqual(
+            _dflash_next_block_size(draft2, 8, 100, initial_block_size=3), 3
+        )
+
+    def test_low_accept_shrinks_block(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        # Last draft sent 7 tokens, ~29% accept -> halves to the floor.
+        draft = self._draft(
+            accept_lens=[2.0] * 8, draft_lens=[7] * 8, dflash_min_block_size=4
+        )
+        self.assertEqual(_dflash_next_block_size(draft, 8, 100), 4)
+
+        # Large current block halves on low accept.
+        draft2 = self._draft(
+            accept_lens=[1.0] * 8, draft_lens=[10] * 8, dflash_min_block_size=4
+        )
+        self.assertEqual(_dflash_next_block_size(draft2, 12, 100), 5)
+
+    def test_high_accept_grows_block(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        draft = self._draft(accept_lens=[7.0] * 8, draft_lens=[7] * 8)
+        self.assertEqual(_dflash_next_block_size(draft, 16, 100), 10)
+
+    def test_block_total_prefers_kwarg(self):
+        from mlx_lm.generate import _dflash_block_total
+
+        draft = self._draft(
+            config=types.SimpleNamespace(block_size=8, runtime_block_size=5)
+        )
+        self.assertEqual(_dflash_block_total(draft, 12), 12)
+        self.assertEqual(_dflash_block_total(draft, None), 5)
+
+        draft2 = self._draft(config=types.SimpleNamespace(block_size=8))
+        self.assertEqual(_dflash_block_total(draft2, None), 8)
 
 
 if __name__ == "__main__":
