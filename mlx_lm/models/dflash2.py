@@ -60,16 +60,9 @@ class ModelArgs(BaseModelArgs):
     def from_dict(cls, params):
         flat = dict(params)
         dflash_cfg = flat.pop("dflash_config", None) or {}
-        for key in (
-            "mask_token_id",
-            "target_layer_ids",
-            "num_target_layers",
-            "runtime_block_size",
-            "draft_window_size",
-            "attention_sink_bias",
-        ):
-            if key in dflash_cfg:
-                flat[key] = dflash_cfg[key]
+        for key, value in dflash_cfg.items():
+            if key not in flat or flat[key] is None:
+                flat[key] = value
         if "causal" in dflash_cfg:
             flat["is_causal"] = bool(dflash_cfg["causal"])
         elif "dflash_query_causal" in flat:

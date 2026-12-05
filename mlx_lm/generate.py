@@ -1065,11 +1065,57 @@ def dflash_generate_step(
         for c in cache:
             if c.is_trimmable():
                 saved.append(None)
-            else:
-                saved.append(c.state)
+                continue
+            s = c.state
+            # ArraysCache.state returns a tuple holding its live cache
+            # list; __setitem__ mutates that list, so copy the container
+            # (the arrays inside are rebound, never written in place).
+            saved.append(tuple(list(e) if isinstance(e, list) else e for e in s))
         return saved
 
+    def _begin_spec_checkpoints(cache, n_steps):
+        if n_steps <= 1:
+            return
+        for c in cache:
+            if not c.is_trimmable() and hasattr(c, "cache"):
+                c._spec_history = [None] * len(c.cache)
+
+    def _clear_spec_checkpoints(cache):
+        for c in cache:
+            if getattr(c, "_spec_history", None) is not None:
+                c._spec_history = None
+
+    def _can_rewind_from_checkpoints(cache, n_steps):
+        if n_steps <= 1:
+            return False
+        for c in cache:
+            if c.is_trimmable():
+                continue
+            hist = getattr(c, "_spec_history", None)
+            if hist is None or not hasattr(c, "cache") or len(hist) != len(c.cache):
+                return False
+            for slot, val in enumerate(c.cache):
+                if val is not None and (
+                    hist[slot] is None or len(hist[slot]) != n_steps
+                ):
+                    return False
+        return True
+
     def _rewind(num_reject, num_commit, block_rows, verify_tokens, saved):
+        if num_reject == 0:
+            return
+        num_accept = num_commit - 1
+        if _can_rewind_from_checkpoints(model_cache, block_rows):
+            # O(1) rollback from per-token checkpoints recorded during
+            # the T=K+1 verify pass — zero full-model replay forwards.
+            for c in model_cache:
+                if c.is_trimmable():
+                    c.trim(num_reject)
+                else:
+                    for slot, hlist in enumerate(c._spec_history):
+                        if hlist is not None:
+                            c[slot] = hlist[num_accept]
+            return
         replay = any(s is not None for s in saved)
         for c, s in zip(model_cache, saved):
             if c.is_trimmable():
@@ -1110,6 +1156,7 @@ def dflash_generate_step(
                 [mx.array([[b]], dtype=draft_tokens.dtype), draft_tokens], axis=1
             )
             saved = _save_state(model_cache)
+            _begin_spec_checkpoints(model_cache, bs)
             captured = []
             logits = model(
                 verify_input,
@@ -1147,6 +1194,7 @@ def dflash_generate_step(
             b = new_tokens[-1]
 
             _rewind(num_reject, num_commit, bs, verify_input, saved)
+            _clear_spec_checkpoints(model_cache)
 
             if prev_tokens is not None:
                 prev_tokens = mx.concatenate(
@@ -1245,6 +1293,7 @@ def stream_generate(
             dflash_generate_step
             if getattr(getattr(draft_model, "config", None), "model_type", "")
             == "dflash2"
+            or getattr(getattr(draft_model, "config", None), "target_layer_ids", None)
             else speculative_generate_step
         )
         token_generator = step(prompt, model, draft_model, stream, **kwargs)
