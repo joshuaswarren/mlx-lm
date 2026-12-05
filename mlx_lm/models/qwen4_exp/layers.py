@@ -859,9 +859,22 @@ class NGramEmbedding(nn.Module):
         # The per-head row ids plus the head offsets index the one
         # concatenated table; the inherited forward dequantizes the
         # gathered packed rows with the per-group bf16 scales and biases.
-        table = self.ngram_embedding[0]
-        idx = (rows + self._offsets).reshape(-1)
-        return table(idx).reshape(rows.shape[:-1] + (rows.shape[-1] * table.dims,))
+        tables = self.ngram_embedding
+        if len(tables) == 1:
+            # The single concatenated table (ple_quantized): the per-head
+            # row ids plus the head offsets index the whole table; the
+            # inherited forward dequantizes the gathered packed rows with
+            # the per-group bf16 scales and biases. One take + one
+            # dequantize per layer replaces 16 per-head dispatch pairs.
+            idx = (rows + self._offsets).reshape(-1)
+            return tables[0](idx).reshape(
+                rows.shape[:-1] + (rows.shape[-1] * tables[0].dims,)
+            )
+        # Float per-head tables (ple_quantized=False): one gather per head.
+        outs = []
+        for h, table in enumerate(tables):
+            outs.append(table(rows[..., h]))
+        return mx.concatenate(outs, axis=-1)
 
     def _ngram_tokens(self, history: mx.array) -> list[mx.array]:
         """x[t], x[t-1], ... for the new tokens; `history` starts with the n-1
