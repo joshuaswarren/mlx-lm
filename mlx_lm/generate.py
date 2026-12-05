@@ -937,9 +937,7 @@ def _dflash_next_block_size(
     return min(block_total, current)
 
 
-def _dflash_block_total(
-    draft_model: nn.Module, draft_block_size: Optional[int]
-) -> int:
+def _dflash_block_total(draft_model: nn.Module, draft_block_size: Optional[int]) -> int:
     if draft_block_size is not None:
         return int(draft_block_size)
     configured = int(draft_model.config.block_size)
@@ -1033,9 +1031,7 @@ def dflash_generate_step(
         if caps is None:
             caps = captured
         else:
-            caps = [
-                mx.concatenate([a, b], axis=1) for a, b in zip(caps, captured)
-            ]
+            caps = [mx.concatenate([a, b], axis=1) for a, b in zip(caps, captured)]
         i += n_to_process
     logits, captured = _capture_step(y[i:])
     if caps is None:
@@ -1147,9 +1143,7 @@ def dflash_generate_step(
             break
 
         with mx.stream(stream):
-            draft_tokens = draft_model.draft_block(
-                b, hidden, draft_cache, bs, sampler
-            )
+            draft_tokens = draft_model.draft_block(b, hidden, draft_cache, bs, sampler)
             mx.async_eval(draft_tokens)
 
             verify_input = mx.concatenate(
@@ -1169,9 +1163,7 @@ def dflash_generate_step(
             if logits_processors:
                 proc_logits = []
                 for row in range(verify_logits.shape[0]):
-                    hist = mx.concatenate(
-                        [prev_tokens, verify_input[0, :row]]
-                    )
+                    hist = mx.concatenate([prev_tokens, verify_input[0, :row]])
                     row_lp = verify_logits[row]
                     for processor in logits_processors:
                         row_lp = processor(hist, row_lp)
@@ -1217,9 +1209,7 @@ def dflash_generate_step(
         quantize_cache_fn(model_cache)
         logprobs = logits[0, -1]
         if logits_processors:
-            prev_tokens = mx.concatenate(
-                [prev_tokens, mx.array([y_cur], mx.uint32)]
-            )
+            prev_tokens = mx.concatenate([prev_tokens, mx.array([y_cur], mx.uint32)])
             for processor in logits_processors:
                 logprobs = processor(prev_tokens, logprobs)
         y_cur = sampler(logprobs)

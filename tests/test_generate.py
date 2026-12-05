@@ -1115,6 +1115,45 @@ class TestDFlashBlockSize(unittest.TestCase):
         draft = self._draft(accept_lens=[7.0] * 8, draft_lens=[7] * 8)
         self.assertEqual(_dflash_next_block_size(draft, 16, 100), 10)
 
+    def test_low_accept_small_block_shrinks_by_two(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        # current = min(8, 4+1) = 5 < 8 -> subtract 2, not halve.
+        draft = self._draft(
+            accept_lens=[0.0] * 8, draft_lens=[4] * 8, dflash_min_block_size=2
+        )
+        self.assertEqual(_dflash_next_block_size(draft, 8, 100), 3)
+
+        # Same branch clamps at the floor when current - 2 < min_total.
+        draft = self._draft(
+            accept_lens=[0.0] * 8, draft_lens=[4] * 8, dflash_min_block_size=4
+        )
+        self.assertEqual(_dflash_next_block_size(draft, 8, 100), 4)
+
+    def test_mid_accept_shrinks_by_two(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        # accept_rate 0.40, mean 4.0 -> mid band: current - 2.
+        draft = self._draft(
+            accept_lens=[4.0] * 8, draft_lens=[10] * 8, dflash_min_block_size=4
+        )
+        self.assertEqual(_dflash_next_block_size(draft, 16, 100), 9)
+
+    def test_middle_band_holds_current(self):
+        from mlx_lm.generate import _dflash_next_block_size
+
+        # accept_rate 0.70 -> neither shrink nor grow: current.
+        draft = self._draft(
+            accept_lens=[7.0] * 8, draft_lens=[10] * 8, dflash_min_block_size=4
+        )
+        self.assertEqual(_dflash_next_block_size(draft, 16, 100), 11)
+
+        # High rate (0.9) but no full hits -> still the hold branch.
+        draft = self._draft(
+            accept_lens=[9.0] * 8, draft_lens=[10] * 8, dflash_min_block_size=4
+        )
+        self.assertEqual(_dflash_next_block_size(draft, 16, 100), 11)
+
     def test_block_total_prefers_kwarg(self):
         from mlx_lm.generate import _dflash_block_total
 
