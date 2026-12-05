@@ -38,7 +38,7 @@ class ModelArgs(BaseModelArgs):
     block_size: int = 16
     mask_token_id: int = 248070
     target_layer_ids: List[int] = field(default_factory=lambda: [1, 8, 15, 22, 29])
-    num_target_layers: int = 32
+    num_target_layers: Optional[int] = None
     layer_types: List[str] = field(default_factory=list)
     sliding_window: Optional[int] = None
     sliding_window_non_causal: bool = False
@@ -74,11 +74,6 @@ class ModelArgs(BaseModelArgs):
             flat["is_causal"] = bool(dflash_cfg["causal"])
         elif "dflash_query_causal" in flat:
             flat["is_causal"] = bool(flat.pop("dflash_query_causal"))
-        # Checkpoints ship num_target_layers as null when it only restates
-        # the target's layer count (RadixArk/Qwen4-35B-A3B-Dflash2).
-        if not flat.get("num_target_layers"):
-            ids = flat.get("target_layer_ids") or []
-            flat["num_target_layers"] = (max(ids) + 1) if ids else 1
         return super().from_dict(flat)
 
     def __post_init__(self):
@@ -600,7 +595,11 @@ class Model(nn.Module):
         inner = getattr(target_model, "model", target_model)
         layers = getattr(inner, "layers", None)
         layer_count = len(layers) if layers is not None else None
-        if layer_count is not None and config.num_target_layers != layer_count:
+        if (
+            layer_count is not None
+            and config.num_target_layers is not None
+            and config.num_target_layers != layer_count
+        ):
             raise ValueError(
                 f"DFlash2 num_target_layers={config.num_target_layers} does not "
                 f"match the target's {layer_count} layers."
