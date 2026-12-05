@@ -204,8 +204,13 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         for (base, name), by_i in sorted(groups.items()):
             ks = [by_i[i] for i in sorted(by_i)]
             dt = weights[ks[0]].dtype
-            full = np.concatenate(
-                [np.asarray(weights[k].view(mx.uint8)) for k in ks], axis=0
+            # Chunked assembly: keep each shard as its own mlx array and let
+            # mx.concatenate fuse lazily on-device, instead of one host-side
+            # np.concatenate + mx.array(full) that materializes a single
+            # ~10 GB buffer (overflows the 23.66 GiB DEVICE_LOCAL heap on
+            # UMA G13C Vulkan). Row-count semantics are unchanged.
+            full = mx.concatenate(
+                [weights[k].view(mx.uint8) for k in ks], axis=0
             )
             # The shards are row-chunks with tail padding past the sum of
             # the head sizes; the park path's split drops it, so do the same.
@@ -222,10 +227,9 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             # the single _QuantizedHead binds as ngram_embedding.0
             weights[f"{mod_base}.0.{name}"] = mx.array(full).view(dt)
             print(
-                f"[ple-assembly] {mod_base}.0.{name} rows={full.shape[0]}",
+                f"[ple-assembly] {mod_base}.0.{name} rows={full.shape[0]} (chunked)",
                 flush=True,
             )
-            del full
 
     has_mtp = getattr(model, "mtp", None) is not None
 
