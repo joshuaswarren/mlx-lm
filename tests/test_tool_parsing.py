@@ -830,6 +830,34 @@ class TestToolParsing(unittest.TestCase):
         tool_call = qwen3_coder.parse_tool_call(test_case, tools)
         self.assertEqual(tool_call["arguments"], {"path": "a>b"})
 
+    def test_infer_tool_parser_custom_python_renderer(self):
+        from mlx_lm.tokenizer_utils import _infer_tool_parser
+
+        class DummyCustomRendererTokenizer:
+            chat_template = None
+
+            def apply_chat_template(
+                self,
+                conversation,
+                tools=None,
+                tokenize=False,
+                add_generation_prompt=True,
+            ):
+                if tools:
+                    return (
+                        "Use:\n<tool_call>\n<function={function-name}>\n"
+                        "<parameter={parameter-name}>\n</parameter>\n"
+                        "</function>\n</tool_call>"
+                    )
+                return ""
+
+            def get_vocab(self):
+                return {}
+
+        self.assertEqual(
+            _infer_tool_parser(DummyCustomRendererTokenizer()), "qwen3_coder"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

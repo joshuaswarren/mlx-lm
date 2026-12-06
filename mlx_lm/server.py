@@ -649,6 +649,7 @@ class ResponseGenerator:
     def _is_batchable(self, args):
         return (
             self.model_provider.is_batchable
+            and self.cli_args.decode_concurrency > 1
             and args.seed is None
             and self.cli_args.kv_bits is None
         )
@@ -754,6 +755,7 @@ class ResponseGenerator:
                         "rqueue": rqueue,
                         "detokenizer": current_tokenizer.detokenizer,
                         "segment_types": segment_types[::-1],
+                        "logprobs": args.logprobs,
                         "top_logprobs": args.top_logprobs,
                     }
                     # just making sure we don't leave a reference around
@@ -864,7 +866,9 @@ class ResponseGenerator:
                             Response(
                                 text,
                                 r.token,
-                                r.logprobs[r.token].item(),
+                                r.logprobs[r.token].item()
+                                if result["logprobs"]
+                                else 0.0,
                                 r.finish_reason,
                                 _format_top_logprobs(
                                     r.logprobs,
@@ -983,7 +987,7 @@ class ResponseGenerator:
                     Response(
                         gen.text,
                         gen.token,
-                        gen.logprobs[gen.token].item(),
+                        gen.logprobs[gen.token].item() if args.logprobs else 0.0,
                         finish_reason,
                         _format_top_logprobs(
                             gen.logprobs, args.top_logprobs, tokenizer
