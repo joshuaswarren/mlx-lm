@@ -989,7 +989,9 @@ class TestDecodeConcurrencyAndLogprobs(unittest.TestCase):
 
         class ForbiddenLogprobs:
             def __getitem__(self, idx):
-                raise AssertionError("logprobs must not be evaluated when logprobs=False")
+                raise AssertionError(
+                    "logprobs must not be evaluated when logprobs=False"
+                )
 
         fake_tok = SimpleNamespace(
             has_thinking=False,
@@ -1052,7 +1054,7 @@ class TestDecodeConcurrencyAndLogprobs(unittest.TestCase):
         ):
             rg._serve_single((rqueue, {"messages": []}, args), None)
 
-        ctx = rqueue.get_nowait()
+        rqueue.get_nowait()
         resp = rqueue.get_nowait()
         self.assertEqual(resp.text, "hi")
         self.assertEqual(resp.logprob, 0.0)

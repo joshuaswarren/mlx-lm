@@ -866,9 +866,11 @@ class ResponseGenerator:
                             Response(
                                 text,
                                 r.token,
-                                r.logprobs[r.token].item()
-                                if result["logprobs"]
-                                else 0.0,
+                                (
+                                    r.logprobs[r.token].item()
+                                    if result["logprobs"]
+                                    else 0.0
+                                ),
                                 r.finish_reason,
                                 _format_top_logprobs(
                                     r.logprobs,
