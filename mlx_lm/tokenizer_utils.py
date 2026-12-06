@@ -619,6 +619,25 @@ def _is_bpe_decoder(decoder):
 def _infer_tool_parser(tokenizer):
     """Attempt to auto-infer a tool parser from the chat template or vocab."""
     chat_template = tokenizer.chat_template
+    if chat_template is None and _infer_thinking_kwarg(tokenizer)[1]:
+        try:
+            chat_template = tokenizer.apply_chat_template(
+                [{"role": "user", "content": ""}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "f",
+                            "description": "",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        except Exception:
+            chat_template = None
     if isinstance(chat_template, str):
         if "<minimax:tool_call>" in chat_template:
             return "minimax_m2"
