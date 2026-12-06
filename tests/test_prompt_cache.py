@@ -890,6 +890,40 @@ class TestBufferedRotatingKVCache(unittest.TestCase):
         keys = cache.keys[..., : cache._idx, :].reshape(-1).tolist()
         self.assertEqual(keys, list(range(12, 17)))
 
+    def test_extract_empty_batch_caches(self):
+        from mlx_lm.models.cache import (
+            ArraysCache,
+            BatchKVCache,
+            BatchRotatingKVCache,
+            CacheList,
+            KVCache,
+        )
+
+        # Empty BatchKVCache (e.g. merged unused MTP KV cache inside CacheList)
+        merged_kv = BatchKVCache.merge([KVCache(), KVCache()])
+        extracted_kv = merged_kv.extract(0)
+        self.assertIsNone(extracted_kv.keys)
+        self.assertEqual(extracted_kv.offset, 0)
+
+        # Empty BatchRotatingKVCache
+        empty_rot = BatchRotatingKVCache(max_size=16, left_padding=[0, 0])
+        extracted_rot = empty_rot.extract(0)
+        self.assertIsNone(extracted_rot.keys)
+
+        # ArraysCache with None slots
+        arr = ArraysCache(2)
+        arr[0] = mx.zeros((2, 4))
+        arr[1] = None
+        extracted_arr = arr.extract(1)
+        self.assertEqual(extracted_arr[0].shape, (1, 4))
+        self.assertIsNone(extracted_arr[1])
+
+        # CacheList containing both populated and empty caches (Qwen4 MTP pattern)
+        cl = CacheList(arr, merged_kv)
+        extracted_cl = cl.extract(0)
+        self.assertEqual(extracted_cl[0][0].shape, (1, 4))
+        self.assertIsNone(extracted_cl[1].keys)
+
 
 if __name__ == "__main__":
     unittest.main()
