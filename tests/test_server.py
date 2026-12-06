@@ -967,5 +967,97 @@ class TestGenerationThreadDeath(unittest.TestCase):
             rg._await_response(Queue())
 
 
+class TestDecodeConcurrencyAndLogprobs(unittest.TestCase):
+    def test_decode_concurrency_one_bypasses_batch_generator(self):
+        from types import SimpleNamespace
+
+        provider = SimpleNamespace(
+            is_batchable=True,
+            cli_args=SimpleNamespace(decode_concurrency=1, kv_bits=None),
+        )
+        rg = object.__new__(ResponseGenerator)
+        rg.model_provider = provider
+        args = SimpleNamespace(seed=None)
+        self.assertFalse(rg._is_batchable(args))
+
+        provider.cli_args.decode_concurrency = 2
+        self.assertTrue(rg._is_batchable(args))
+
+    def test_serve_single_skips_logprobs_item_when_logprobs_disabled(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class ForbiddenLogprobs:
+            def __getitem__(self, idx):
+                raise AssertionError("logprobs must not be evaluated when logprobs=False")
+
+        fake_tok = SimpleNamespace(
+            has_thinking=False,
+            has_tool_calling=False,
+            tool_parser=None,
+            eos_token_ids=set(),
+            structural_markers=(),
+            encode=lambda s, add_special_tokens=False: [1],
+        )
+        provider = SimpleNamespace(
+            model=object(),
+            tokenizer=fake_tok,
+            draft_model=None,
+            model_key=("m", None, None),
+            cli_args=SimpleNamespace(
+                prefill_step_size=2048,
+                kv_bits=None,
+                kv_group_size=64,
+                quantized_kv_start=0,
+            ),
+        )
+        rg = object.__new__(ResponseGenerator)
+        rg.model_provider = provider
+        rg.prompt_cache = LRUPromptCache()
+        rg._state_machine_cache = {}
+        rg._tokenize = lambda tok, req, args: ([1, 2], [[1, 2]], ["user"], None)
+        rg._log_cache_stats = lambda: None
+
+        fake_gen = SimpleNamespace(
+            text="hi",
+            token=42,
+            logprobs=ForbiddenLogprobs(),
+            finish_reason="stop",
+        )
+        rqueue = Queue()
+        args = SimpleNamespace(
+            stop_words=[],
+            seed=None,
+            max_tokens=4,
+            num_draft_tokens=0,
+            logprobs=False,
+            top_logprobs=-1,
+            temperature=0.0,
+            top_p=1.0,
+            min_p=0.0,
+            min_tokens_to_keep=1,
+            top_k=0,
+            xtc_probability=0.0,
+            xtc_threshold=0.1,
+            repetition_penalty=None,
+            repetition_context_size=20,
+            logit_bias=None,
+        )
+        with (
+            patch("mlx_lm.server._make_sampler", return_value=None),
+            patch("mlx_lm.server._make_logits_processors", return_value=[]),
+            patch("mlx_lm.server.make_prompt_cache", return_value=[]),
+            patch("mlx_lm.server.stream_generate", return_value=iter([fake_gen])),
+            patch.object(rg.prompt_cache, "insert_cache"),
+        ):
+            rg._serve_single((rqueue, {"messages": []}, args), None)
+
+        ctx = rqueue.get_nowait()
+        resp = rqueue.get_nowait()
+        self.assertEqual(resp.text, "hi")
+        self.assertEqual(resp.logprob, 0.0)
+        self.assertIsNone(rqueue.get_nowait())
+
+
 if __name__ == "__main__":
     unittest.main()
