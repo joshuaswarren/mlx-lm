@@ -1028,6 +1028,15 @@ def _inject4(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
 
 def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
     """Add `x` to every hyper-connection stream, scaled per stream."""
+    if (
+        os.environ.get("MLX_OMARCHY_HC_MIX", "1") != "0"
+        and hasattr(mx.fast, "hc_inject")
+        and hyper.dtype == mx.bfloat16
+        and x.dtype == mx.bfloat16
+        and inject.dtype == mx.bfloat16
+        and hyper.size == inject.shape[-1] * x.shape[-1]
+    ):
+        return mx.fast.hc_inject(hyper, x, inject, inject.shape[-1])
     h4 = _inject4(hyper.reshape(*hyper.shape[:-1], inject.shape[-1], -1), x, inject)
     return h4.reshape(hyper.shape)
 
