@@ -984,7 +984,7 @@ class GatedResidual(nn.Module):
             and os.environ.get("MLX_OMARCHY_HC_MIX", "1") != "0"
             and hasattr(mx.fast, "hc_residual_mix")
             and hyper.dtype == mx.bfloat16
-            and hyper.size == self.hc * self.d
+            and hyper.shape[-1] == self.hc * self.d
             and isinstance(w_down, nn.QuantizedLinear)
             and isinstance(w_up, nn.QuantizedLinear)
             and w_down.group_size == 64
@@ -1034,7 +1034,7 @@ def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
         and hyper.dtype == mx.bfloat16
         and x.dtype == mx.bfloat16
         and inject.dtype == mx.bfloat16
-        and hyper.size == inject.shape[-1] * x.shape[-1]
+        and hyper.shape[-1] == inject.shape[-1] * x.shape[-1]
     ):
         return mx.fast.hc_inject(hyper, x, inject, inject.shape[-1])
     h4 = _inject4(hyper.reshape(*hyper.shape[:-1], inject.shape[-1], -1), x, inject)
