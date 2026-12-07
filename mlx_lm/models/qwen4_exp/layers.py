@@ -833,28 +833,38 @@ class NGramEmbedding(nn.Module):
         rows = mx.concatenate(rows, axis=-1)
 
         if self._host_tables:
+            # Gather all heads' rows on the host first, then upload and
+            # dequantize once: ~3 copies + 1 dequantize per call instead of
+            # a 16-pair dispatch burst per token.
             r = np.asarray(rows)
+            t0 = self._host_tables[0]
+            if "scales" in t0:
+                ws, ss, bs = [], [], []
+                for h in range(self.ngram_heads):
+                    t = self._host_tables[h]
+                    idx = r[..., h]
+                    ws.append(t["weight"][idx])
+                    ss.append(t["scales"][idx])
+                    bs.append(t["biases"][idx])
+                w = mx.array(np.stack(ws, axis=-2)).view(t0["_dtypes"]["weight"])
+                out = mx.dequantize(
+                    w,
+                    scales=mx.array(np.stack(ss, axis=-2)).view(
+                        t0["_dtypes"]["scales"]
+                    ),
+                    biases=mx.array(np.stack(bs, axis=-2)).view(
+                        t0["_dtypes"]["biases"]
+                    ),
+                    group_size=self._host_gs,
+                    bits=self._host_bits,
+                )
+                return out.reshape(out.shape[:-2] + (self.ngram_heads * self.head_dim,))
             outs = []
             for h in range(self.ngram_heads):
                 t = self._host_tables[h]
-                idx = r[..., h]
-                w = mx.array(t["weight"][idx]).view(t["_dtypes"]["weight"])
-                if "scales" in t:
-                    outs.append(
-                        mx.dequantize(
-                            w,
-                            scales=mx.array(t["scales"][idx]).view(
-                                t["_dtypes"]["scales"]
-                            ),
-                            biases=mx.array(t["biases"][idx]).view(
-                                t["_dtypes"]["biases"]
-                            ),
-                            group_size=self._host_gs,
-                            bits=self._host_bits,
-                        )
-                    )
-                else:
-                    outs.append(w)
+                outs.append(
+                    mx.array(t["weight"][r[..., h]]).view(t["_dtypes"]["weight"])
+                )
             return mx.concatenate(outs, axis=-1)
         # The per-head row ids plus the head offsets index the one
         # concatenated table; the inherited forward dequantizes the
