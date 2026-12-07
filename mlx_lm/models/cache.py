@@ -348,12 +348,16 @@ class KVCache(_BaseCache):
         prev = self.offset
         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
             B, n_kv_heads, _, k_head_dim = keys.shape
-            v_head_dim = values.shape[3]
+            # `values=None` means the caller rewrites the appended rows itself:
+            # the buffer still grows, and the dead write is skipped.
+            v_head_dim = values.shape[3] if values is not None else k_head_dim
             n_steps = (self.step + keys.shape[2] - 1) // self.step
             k_shape = (B, n_kv_heads, n_steps * self.step, k_head_dim)
             v_shape = (B, n_kv_heads, n_steps * self.step, v_head_dim)
             new_k = mx.zeros(k_shape, keys.dtype)
-            new_v = mx.zeros(v_shape, values.dtype)
+            new_v = mx.zeros(
+                v_shape, values.dtype if values is not None else keys.dtype
+            )
             if self.keys is not None:
                 if prev % self.step != 0:
                     self.keys = self.keys[..., :prev, :]
@@ -365,7 +369,8 @@ class KVCache(_BaseCache):
 
         self.offset += keys.shape[2]
         self.keys[..., prev : self.offset, :] = keys
-        self.values[..., prev : self.offset, :] = values
+        if values is not None:
+            self.values[..., prev : self.offset, :] = values
         return self.keys_and_values()
 
     def keys_and_values(self):
