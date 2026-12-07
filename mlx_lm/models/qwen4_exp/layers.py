@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+import os
 from functools import partial
 from typing import Any
 
@@ -675,6 +676,14 @@ class SparseMoeBlock(nn.Module):
         # The softmax of the top-k logits: the reference's renormalized top-k.
         w = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
         out = (self.switch_mlp(x, idx) * w[..., None]).sum(axis=-2).astype(x.dtype)
+        shared_res = getattr(mx.fast, "moe_shared_residual", None)
+        if (
+            shared_res is not None
+            and os.environ.get("MLX_OMARCHY_MOE_SHARED", "1") != "0"
+            and x.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+        ):
+            return shared_res(out, self.shared_expert(x), self.shared_expert_gate(x))
         return out + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
 
 
