@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+import os
 from functools import partial
 from typing import Any
 
@@ -976,6 +977,35 @@ class GatedResidual(nn.Module):
         self.input_mix_weight_up = nn.Linear(self.lowrank, hc_dim, bias=False)
 
     def __call__(self, hyper: mx.array) -> mx.array | tuple[mx.array, mx.array]:
+        w_down = self.input_mix_weight_down
+        w_up = self.input_mix_weight_up
+        if (
+            self.use_combine
+            and os.environ.get("MLX_OMARCHY_HC_MIX", "1") != "0"
+            and hasattr(mx.fast, "hc_residual_mix")
+            and hyper.dtype == mx.bfloat16
+            and hyper.size == self.hc * self.d
+            and isinstance(w_down, nn.QuantizedLinear)
+            and isinstance(w_up, nn.QuantizedLinear)
+            and w_down.group_size == 64
+            and w_up.group_size == 64
+            and w_down.bits in (4, 8)
+            and w_up.bits in (4, 8)
+            and mx.default_device() == mx.gpu
+        ):
+            return mx.fast.hc_residual_mix(
+                hyper,
+                self.hc_norm.weight,
+                w_down.weight,
+                w_down.scales,
+                w_down.biases,
+                w_up.weight,
+                w_up.scales,
+                w_up.biases,
+                self.lowrank,
+                self.hc,
+                self.hc_norm.eps,
+            )
         normed = self.hc_norm(hyper)
         down = self.input_mix_weight_down(normed)
         up = self.input_mix_weight_up(nn.silu(down[..., : self.lowrank] / self.hc))
