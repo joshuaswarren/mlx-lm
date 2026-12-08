@@ -351,6 +351,12 @@ class QSAIndexer(nn.Module):
             None if type(cache) is KVCache else raw_k[:, None],
         )[0][:, 0]
         n = keys.shape[1]
+        # The read paths only touch rows that end a complete block
+        # (r - 1::r), so the pooled rows below are dead unless one of the new
+        # rows ends a block. With no left padding that is every r-th call at
+        # decode; the other calls skip the mean, norm, rope and write.
+        if pad is None and n % r >= S:
+            return keys
         # Each new row gets the mean of the r rows that end at it. Rows before row 0
         # are zeros: they are in no block.
         start = n - S - (r - 1)
