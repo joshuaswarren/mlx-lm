@@ -13,6 +13,7 @@ try:
 except ImportError:  # older mlx-lm layout: no kernels package
     sparse_attention = None
 from mlx_lm.models.base import scaled_dot_product_attention
+from mlx_lm.models.cache import KVCache
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 from mlx_lm.models.qwen4_exp.config import TextArgs
 from mlx_lm.models.switch_layers import SwitchGLU
@@ -343,7 +344,12 @@ class QSAIndexer(nn.Module):
         S = raw_k.shape[1]
         r = self.compress_ratio
         # The values of the new rows are written below.
-        keys = cache.update_and_fetch(raw_k[:, None], raw_k[:, None])[0][:, 0]
+        # The values rows appended here are overwritten by block_keys below, so
+        # only keys are pushed. Other cache classes still take the pair.
+        keys = cache.update_and_fetch(
+            raw_k[:, None],
+            None if type(cache) is KVCache else raw_k[:, None],
+        )[0][:, 0]
         n = keys.shape[1]
         # Each new row gets the mean of the r rows that end at it. Rows before row 0
         # are zeros: they are in no block.
