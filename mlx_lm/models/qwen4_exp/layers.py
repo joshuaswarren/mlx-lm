@@ -732,6 +732,40 @@ def _ngram_multipliers(*, vocab_size: int, ngram_size: int, seed: int) -> list[i
     ]
 
 
+def _binding_head_groups(
+    sizes: list[int], row_bytes: int, limit: int | None
+) -> list[tuple[int, int]]:
+    """Consecutive head ranges whose packed rows fit one storage binding.
+
+    A Vulkan dispatch binds each table whole, and maxStorageBufferRange caps
+    a binding at 4 GiB on Honeykrisp; the oQ4e 35B tables reach ~10 GiB per
+    layer, so one concatenated table cannot be gathered there. No limit (a
+    backend that reports none) keeps every head in one table.
+    """
+    if not limit:
+        return [(0, len(sizes))]
+    groups, start, used = [], 0, 0
+    for h, s in enumerate(sizes):
+        need = s * row_bytes
+        if need > limit:
+            raise ValueError(
+                f"PLE head {h} needs {need} bytes in one binding; the device allows {limit}."
+            )
+        if used + need > limit:
+            groups.append((start, h))
+            start, used = h, 0
+        used += need
+    groups.append((start, len(sizes)))
+    return groups
+
+
+def _max_binding_bytes() -> int | None:
+    try:
+        return int(mx.device_info().get("max_storage_buffer_range", 0)) or None
+    except Exception:
+        return None
+
+
 class _QuantizedHead(nn.QuantizedEmbedding):
     """A quantized embedding built directly in the checkpoint's layout.
 
@@ -799,15 +833,24 @@ class NGramEmbedding(nn.Module):
             # checkpoint's packed shards. The bias rows load into a plain
             # per-head param and the lookup adds them back (the inherited
             # forward dequantizes without a bias term).
-            # One concatenated table per layer (sum of head_vocab_sizes
-            # rows): a single take + dequantize per layer replaces 16
-            # per-head dispatch pairs per token. Single allocations of the
-            # resulting ~10 GB buffer are supported by the driver (the
-            # 64 GiB per-client window, measured).
+            # One concatenated table per group of heads (sum of their
+            # head_vocab_sizes rows): a single take + dequantize per group
+            # replaces 16 per-head dispatch pairs per token. A group holds
+            # as many heads as one storage binding can address (4 GiB on
+            # Honeykrisp), so the ~10 GiB 35B layer splits into 3 tables.
+            self._head_groups = _binding_head_groups(
+                sizes, head_dim * 4 // 8, _max_binding_bytes()
+            )
+            self._group_offsets = [
+                mx.array([offsets[h] - offsets[h0] for h in range(h0, h1)], dtype=mx.int64)
+                for h0, h1 in self._head_groups
+            ]
             self.ngram_embedding = [
-                _QuantizedHead(sum(sizes), head_dim, group_size=32, bits=4)
+                _QuantizedHead(sum(sizes[h0:h1]), head_dim, group_size=32, bits=4)
+                for h0, h1 in self._head_groups
             ]
         else:
+            self._head_groups = None
             self.ngram_embedding = [nn.Embedding(s, head_dim) for s in sizes]
 
         mults = _ngram_multipliers(
@@ -887,20 +930,22 @@ class NGramEmbedding(nn.Module):
                     mx.array(t["weight"][r[..., h]]).view(t["_dtypes"]["weight"])
                 )
             return mx.concatenate(outs, axis=-1)
-        # The per-head row ids plus the head offsets index the one
-        # concatenated table; the inherited forward dequantizes the
-        # gathered packed rows with the per-group bf16 scales and biases.
         tables = self.ngram_embedding
-        if len(tables) == 1:
-            # The single concatenated table (ple_quantized): the per-head
-            # row ids plus the head offsets index the whole table; the
-            # inherited forward dequantizes the gathered packed rows with
-            # the per-group bf16 scales and biases. One take + one
-            # dequantize per layer replaces 16 per-head dispatch pairs.
-            idx = (rows + self._offsets).reshape(-1)
-            return tables[0](idx).reshape(
-                rows.shape[:-1] + (rows.shape[-1] * tables[0].dims,)
-            )
+        if self._head_groups is not None:
+            # Quantized group tables: each head's row ids plus its offset
+            # inside the group index that group's table; the inherited
+            # forward dequantizes the gathered packed rows with the
+            # per-group bf16 scales and biases.
+            outs = []
+            for (h0, h1), table, offs in zip(
+                self._head_groups, tables, self._group_offsets
+            ):
+                part = rows[..., h0:h1]
+                idx = (part + offs).reshape(-1)
+                outs.append(
+                    table(idx).reshape(part.shape[:-1] + ((h1 - h0) * table.dims,))
+                )
+            return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=-1)
         # Float per-head tables (ple_quantized=False): one gather per head.
         outs = []
         for h, table in enumerate(tables):

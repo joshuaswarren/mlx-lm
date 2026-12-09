@@ -4,11 +4,14 @@
 directly, and decode through the inherited forward - and the float
 per-head path indexed per head with no cross-head offset bleed."""
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from mlx_lm.models.qwen4_exp.layers import _QuantizedHead
+from mlx_lm.models.qwen4_exp import layers
+from mlx_lm.models.qwen4_exp.layers import NGramEmbedding, _QuantizedHead, _binding_head_groups
 
 
 def test_ple_resident_head_load_and_decode():
@@ -84,12 +87,6 @@ def test_ple_quantized_false_indexes_per_head():
         np.testing.assert_array_equal(col, ref)
 
 
-if __name__ == "__main__":
-    test_ple_resident_head_load_and_decode()
-    test_ple_quantized_false_indexes_per_head()
-    print("test_ple_resident: ok")
-
-
 def test_ple_offsets_match_head_sizes():
     """w7K's pin: the _offsets used by the single-table lookup must be the
     exact cumulative row starts of the per-head sizes, and every head's
@@ -103,6 +100,52 @@ def test_ple_offsets_match_head_sizes():
         for probe in (0, sizes[h] // 2, sizes[h] - 1):
             gid = offsets[h] + probe
             assert offsets[h] <= gid < offsets[h] + sizes[h]
+
+
+def _ngram_layer(limit, monkeypatch):
+    monkeypatch.setattr(layers, "_max_binding_bytes", lambda: limit)
+    args = SimpleNamespace(
+        ngram_size=3, heads_per_ngram=2, eos_token_id=1, ple_embed_dim=4 * 64,
+        ngram_vocab_size_base=40, vocab_size=1000, seed=1234, ple_quantized=True,
+    )
+    return NGramEmbedding(args, ple_layer_index=1)
+
+
+def test_ple_binding_groups_match_single_table(monkeypatch):
+    """Splitting the resident table at the storage-binding limit (4 GiB on
+    Honeykrisp, where the 35B's ~10 GiB layer table cannot bind) must give
+    the same embedding bits as the one-table layout for every n-gram row."""
+    one = _ngram_layer(None, monkeypatch)
+    sizes = one.head_vocab_sizes
+    row_bytes = one.head_dim * 4 // 8
+    # A limit that fits two heads' rows (sizes are distinct primes) forces
+    # groups (0, 2), (2, 4).
+    limit = row_bytes * max(sizes[0] + sizes[1], sizes[2] + sizes[3])
+    assert limit < row_bytes * (sizes[0] + sizes[1] + sizes[2])
+    split = _ngram_layer(limit, monkeypatch)
+    assert split._head_groups == [(0, 2), (2, 4)]
+
+    rng = np.random.default_rng(3)
+    matrix = mx.array(rng.uniform(-2.0, 2.0, (sum(sizes), one.head_dim)).astype(np.float32))
+    packed, scales, biases = mx.quantize(matrix, 32, 4)
+    one.ngram_embedding[0].update({"weight": packed, "scales": scales.astype(mx.bfloat16),
+                                   "biases": biases.astype(mx.bfloat16)})
+    start = 0
+    for (h0, h1), table in zip(split._head_groups, split.ngram_embedding):
+        n = sum(sizes[h0:h1])
+        table.update({"weight": packed[start : start + n],
+                      "scales": scales[start : start + n].astype(mx.bfloat16),
+                      "biases": biases[start : start + n].astype(mx.bfloat16)})
+        start += n
+
+    ids = mx.array(rng.integers(2, 1000, size=(2, 37)), dtype=mx.int32)
+    np.testing.assert_array_equal(np.array(one(ids).astype(mx.float32)),
+                                  np.array(split(ids).astype(mx.float32)))
+
+
+def test_ple_binding_groups_refuse_an_oversize_head():
+    with np.testing.assert_raises(ValueError):
+        _binding_head_groups([10, 50, 10], row_bytes=4, limit=100)
 
 
 if __name__ == "__main__":

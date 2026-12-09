@@ -191,12 +191,12 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             ple_raw[k] = (np.asarray(v.view(mx.uint8)), v.dtype, v.shape[-1])
             del v
     else:
-        # One concatenated table per layer: the checkpoint splits each
+        # One concatenated table per head group: the checkpoint splits each
         # table into row-chunks spelled `ngram_embedding.shards.{i}.{name}`;
         # concatenate them in numpy (an on-device concatenate of the full
-        # table would spike VRAM) and assign as `ngram_embedding.{name}` -
-        # the single _QuantizedHead indexes the whole table with
-        # per-head-offset row ids.
+        # table would spike VRAM) and assign each head group's rows as
+        # `ngram_embedding.{g}.{name}` - each _QuantizedHead indexes its
+        # group's table with per-head-offset row ids.
         groups = {}
         for k in ple_keys:
             base, si, name = k.rsplit(".", 2)
@@ -207,24 +207,24 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             full = np.concatenate(
                 [np.asarray(weights[k].view(mx.uint8)) for k in ks], axis=0
             )
-            # The shards are row-chunks with tail padding past the sum of
-            # the head sizes; the park path's split drops it, so do the same.
-            total = sum(
-                int(n)
-                for n in model.model.layers[
-                    int(base.split(".layers.")[1].split(".")[0])
-                ].ple.ple_embedding.head_vocab_sizes
-            )
-            full = full[:total]
+            emb = model.model.layers[
+                int(base.split(".layers.")[1].split(".")[0])
+            ].ple.ple_embedding
             for k in ks:
                 del weights[k]
             mod_base = base[: -len(".shards")]
-            # the single _QuantizedHead binds as ngram_embedding.0
-            weights[f"{mod_base}.0.{name}"] = mx.array(full).view(dt)
-            print(
-                f"[ple-assembly] {mod_base}.0.{name} rows={full.shape[0]}",
-                flush=True,
-            )
+            # Rows past the sum of the head sizes are the shards' tail
+            # padding; the park path's split drops it, so do the same. A
+            # model quantized after construction keeps one table per head.
+            head_groups = emb._head_groups or [
+                (h, h + 1) for h in range(len(emb.head_vocab_sizes))
+            ]
+            start = 0
+            for g, (h0, h1) in enumerate(head_groups):
+                rows = sum(int(n) for n in emb.head_vocab_sizes[h0:h1])
+                weights[f"{mod_base}.{g}.{name}"] = mx.array(full[start : start + rows]).view(dt)
+                print(f"[ple-assembly] {mod_base}.{g}.{name} rows={rows}", flush=True)
+                start += rows
             del full
 
     has_mtp = getattr(model, "mtp", None) is not None
